@@ -55,6 +55,9 @@ passman ssh add <private-key-file> [--name NAME] [--vault vault-name]
 passman ssh list [--vault vault-name]
 eval "$(passman ssh env)"
 
+# Unlock a vault for scripts (cache the master password in the agent)
+passman unlock [--vault vault-name] && ./some-script
+
 # Immediately lock the background agent and clear cached passwords and SSH keys
 passman lock
 
@@ -71,7 +74,7 @@ Vaults are stored as `~/.passman/vaults/<name>/vault.enc`.
 | `passman secret` | `add`, `get`, `list`, `remove`, `export`, `import` |
 | `passman vault` | `init`, `list`, `passwd`, `config`, `sync`, `destroy` |
 | `passman ssh` | `add`, `list`, `env`, `askpass` |
-| `passman` | `generate`, `lock`, `upgrade` |
+| `passman` | `generate`, `unlock`, `lock`, `upgrade` |
 
 ## Commands
 
@@ -414,6 +417,28 @@ as its only argument and prints the answer:
   input.
 - `SSH_ASKPASS_PROMPT=confirm` prompts show a Deny/Allow dialog and exit `0`
   for Allow, `1` for Deny.
+
+---
+
+### unlock
+
+Ask for the master password, verify it, and cache it in the background agent
+for the vault's `session-timeout`. Commands that follow (including ones run by
+scripts) do not prompt until the session expires or `passman lock` runs.
+Running it on an unlocked vault refreshes the session.
+
+```bash
+passman unlock
+passman --vault work unlock && ./deploy.sh
+```
+
+- Exits non-zero when the password is wrong, the vault does not exist, or the
+  password cannot be cached (agent unreachable, or `session-timeout` is `0` —
+  checked before prompting). A script chained with `&&` only runs once the
+  vault is really unlocked.
+- Status goes to stderr; nothing is written to stdout.
+- A vault without a password succeeds immediately ("nothing to unlock").
+- Also loads the vault's SSH keys into the agent, like any other unlock.
 
 ---
 

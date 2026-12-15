@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -102,25 +103,38 @@ func isNoPassword() bool {
 	return cfg.NoPassword
 }
 
+var (
+	errAgentNotConfigured = errors.New("agent not configured")
+	errSessionCacheOff    = errors.New("session caching is disabled for this vault (session-timeout is 0)")
+)
+
+// cacheInAgent is best effort: commands keep working without the agent.
 func cacheInAgent(pw []byte) {
-	if app.SocketPath == "" || len(pw) == 0 {
+	if len(pw) == 0 {
 		return
+	}
+	_ = storeInAgent(pw)
+}
+
+// storeInAgent caches the password in the agent, starting it if allowed, and
+// reports why the password could not be cached.
+func storeInAgent(pw []byte) error {
+	if app.SocketPath == "" {
+		return errAgentNotConfigured
 	}
 	ttl := loadSessionTimeout()
 	if ttl <= 0 {
-		return
+		return errSessionCacheOff
 	}
 	client := agent.NewClient(app.SocketPath)
-	if err := client.Store(app.VaultPath, pw, ttl); err == nil {
-		return
+	err := client.Store(app.VaultPath, pw, ttl)
+	if err == nil || !app.AutoStartAgent {
+		return err
 	}
-	if !app.AutoStartAgent {
-		return
+	if err := ensureAgent(app.SocketPath, app.SSHSocketPath, app.SSHUnlockVault); err != nil {
+		return fmt.Errorf("start agent: %w", err)
 	}
-	if ensureAgent(app.SocketPath, app.SSHSocketPath, app.SSHUnlockVault) == nil {
-		client = agent.NewClient(app.SocketPath)
-		_ = client.Store(app.VaultPath, pw, ttl)
-	}
+	return agent.NewClient(app.SocketPath).Store(app.VaultPath, pw, ttl)
 }
 
 func loadSessionTimeout() time.Duration {

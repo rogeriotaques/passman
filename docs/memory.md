@@ -1,5 +1,13 @@
 # Work Log
 
+## 2026-12-15: `passman unlock` (0.7.0)
+
+- **Why**: scripts needed the vault unlocked first; the workaround `passman secret list` opened the interactive selector, which had to be dismissed with Ctrl+C.
+- **Change** (`cmd/unlock.go`): root command `unlock` (`--vault` aware, no args). It prompts (or reads a stdin line), decrypts the vault to verify the password, and caches it in the agent for `session-timeout`. It **fails** when the password cannot be cached (no socket, `session-timeout 0` — checked before prompting, agent unreachable/fails to start) so `unlock && script` never goes on to a script that will prompt anyway. Passwordless vaults succeed with "nothing to unlock". Status goes to stderr, stdout stays empty. If the vault is already unlocked, the session TTL is refreshed.
+- **Refactor** (`cmd/input.go`): `cacheInAgent` is now a best-effort wrapper around the new `storeInAgent(pw) error`; `errAgentNotConfigured`, `errSessionCacheOff`.
+- **Tests**: `cmd/unlock_test.go` (caches + no stdout, wrong password not cached, agent unavailable, auto-start, session-timeout 0 without prompt, passwordless, missing vault, `--vault` name, extra args).
+- **Not done**: `VERSION` bumped to 0.7.0, but the binary was not installed, tagged, or released.
+
 ## 2026-12-15: `secret export` no longer prints secrets by default (0.6.0)
 
 - **Bug**: `secret export` uses `DisableFlagParsing`, and `parseExportArgs` silently skipped `--help`/`-h` and every unknown flag, so `passman secret export --help` (or `-h`, or a typo like `--hlep`) unlocked the vault and printed every secret. A bare `secret export` also dumped all values to stdout — easy to leak into scrollback, logs, or an agent transcript. Also, `--vault <name>` made `<name>` the secret filter (`export --vault work` exported nothing).

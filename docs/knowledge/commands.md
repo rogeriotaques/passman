@@ -24,6 +24,7 @@ specific vault (default: "default").
 | `ssh env` | `cmd/ssh_env.go` | Print SSH_AUTH_SOCK/SSH_ASKPASS exports, write `~/.passman/askpass` |
 | `ssh askpass` | `cmd/ssh_askpass.go` | SSH_ASKPASS implementation (vault lookup, terminal, or dialog) |
 | `generate` | `cmd/generate.go` | Generate a random password |
+| `unlock` | `cmd/unlock.go` | Verify the master password and cache it in the agent (fails if it cannot be cached) |
 | `lock` | `cmd/lock.go` | Clear agent cached passwords |
 | `upgrade` | `cmd/upgrade.go` | Upgrade to the latest version |
 
@@ -35,6 +36,7 @@ the hidden `_agent` daemon stays a root command. `_agent --ssh-socket <path>
 
 - `app.loadVault()` — unlock vault + load entries (used by get/list/add/remove/export/import)
 - `app.saveAndSync()` — save vault + trigger auto-sync (used by add/remove/import/passwd)
+- `cacheInAgent()` — best-effort cache after an unlock; `storeInAgent()` is the same but returns why caching failed (used by `unlock`)
 - `copyToClipboard()` — copy to clipboard with auto-clear message
 - `toEnvVar()` — convert entry name to SCREAMING_SNAKE_CASE
 - `shellEscape()` — escape single quotes for shell safety

@@ -59,6 +59,9 @@ passman ssh add <private-key-file> [--name NAME]
 passman ssh list
 eval "$(passman ssh env)"      # SSH_AUTH_SOCK + SSH_ASKPASS, put it in your shell rc
 
+# Unlock a vault ahead of scripts (caches the master password in the agent)
+passman unlock [--vault vault-name] && ./some-script
+
 # Clear cached passwords and SSH keys from the agent
 passman lock
 
