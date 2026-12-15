@@ -246,7 +246,7 @@ func TestConfig_Git_RoundTrip(t *testing.T) {
 
 func TestConfig_Keys_IncludeSSH(t *testing.T) {
 	keys := ConfigKeys()
-	expected := map[string]bool{"ssh-timeout": true, "ssh-confirm": true}
+	expected := map[string]bool{"ssh-timeout": true, "ssh-confirm": true, "ssh-confirm-grace": true, "ssh-confirm-max": true}
 	for _, k := range keys {
 		delete(expected, k)
 	}
@@ -376,6 +376,35 @@ func TestConfig_SSHConfirmGrace(t *testing.T) {
 		t.Error("expected error for negative value")
 	}
 	if err := cfg.Set("ssh-confirm-grace", "soon"); err == nil {
+		t.Error("expected error for non-numeric value")
+	}
+}
+
+func TestConfig_SSHConfirmMax(t *testing.T) {
+	cfg := &Config{}
+	val, err := cfg.Get("ssh-confirm-max")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if val != "60" || cfg.SSHConfirmMax() != time.Hour {
+		t.Errorf("expected default 60m, got %q / %v", val, cfg.SSHConfirmMax())
+	}
+	if err := cfg.Set("ssh-confirm-max", "0"); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SSHConfirmMax() != 0 {
+		t.Error("expected 0 to disable sliding approvals")
+	}
+	if err := cfg.Set("ssh-confirm-max", "120"); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SSHConfirmMax() != 2*time.Hour {
+		t.Errorf("expected 2h, got %v", cfg.SSHConfirmMax())
+	}
+	if err := cfg.Set("ssh-confirm-max", "-1"); err == nil {
+		t.Error("expected error for negative value")
+	}
+	if err := cfg.Set("ssh-confirm-max", "later"); err == nil {
 		t.Error("expected error for non-numeric value")
 	}
 }

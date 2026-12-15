@@ -51,7 +51,9 @@
   and the key. An approval is remembered for `ssh-confirm-grace` seconds
   (default 60) keyed by the peer's executable path and the key fingerprint —
   never by pid, never for unknown peers; a denial revokes it, lock/unload
-  clears it
+  clears it. Each use restarts the grace, but never past `ssh-confirm-max`
+  minutes (default 60) after the Allow click, so a program that keeps signing
+  is asked again at least that often
 - On-demand unlock loads keys only — it never caches the master password, so
   triggering the prompt cannot widen a client's access; prompts back off
   exponentially after cancellations (10 s → 15 min) and can be disabled with

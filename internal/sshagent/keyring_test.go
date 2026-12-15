@@ -381,11 +381,7 @@ func TestKeyring_ConfirmGraceExpires(t *testing.T) {
 	req := SignRequest{PeerPID: 10, PeerName: "/usr/bin/ssh"}
 
 	kr.sign(edPub, []byte("x"), 0, req)
-	kr.mu.Lock()
-	for k := range kr.approvals {
-		kr.approvals[k] = time.Now().Add(-2 * time.Minute)
-	}
-	kr.mu.Unlock()
+	ageApprovals(kr, 2*time.Minute, 2*time.Minute)
 	kr.sign(edPub, []byte("x"), 0, req)
 
 	if prompts != 2 {
@@ -425,11 +421,7 @@ func TestKeyring_DenyRevokesGraceAndLockClearsIt(t *testing.T) {
 	req := SignRequest{PeerPID: 10, PeerName: "/usr/bin/ssh"}
 
 	kr.sign(edPub, []byte("x"), 0, req) // allowed → grace
-	kr.mu.Lock()
-	for k := range kr.approvals {
-		kr.approvals[k] = time.Now().Add(-2 * time.Minute)
-	}
-	kr.mu.Unlock()
+	ageApprovals(kr, 2*time.Minute, 2*time.Minute)
 	allowNext = false
 	if _, err := kr.sign(edPub, []byte("x"), 0, req); !errors.Is(err, ErrDenied) {
 		t.Fatalf("expected denial, got %v", err)
@@ -445,5 +437,71 @@ func TestKeyring_DenyRevokesGraceAndLockClearsIt(t *testing.T) {
 	kr.sign(edPub, []byte("x"), 0, req)
 	if prompts != 4 {
 		t.Errorf("Clear must drop approvals, got %d prompts", prompts)
+	}
+}
+
+// ageApprovals moves every approval back in time: granted is how long ago the
+// user clicked Allow, used how long ago the approval was last relied on.
+func ageApprovals(kr *Keyring, granted, used time.Duration) {
+	kr.mu.Lock()
+	defer kr.mu.Unlock()
+	now := time.Now()
+	for k := range kr.approvals {
+		kr.approvals[k] = approval{granted: now.Add(-granted), lastUsed: now.Add(-used)}
+	}
+}
+
+func TestKeyring_ConfirmGraceSlidesWithUse(t *testing.T) {
+	edKey, edPub := ed25519PEM(t)
+	prompts := 0
+	kr := NewKeyring(func(SignRequest) bool { prompts++; return true })
+	kr.Load("v1", []vault.Entry{{Name: "ssh/id", Value: edKey}}, LoadOptions{TTL: time.Hour, Confirm: true, ConfirmGrace: time.Minute, ConfirmMax: time.Hour})
+	req := SignRequest{PeerPID: 10, PeerName: "/usr/bin/ssh"}
+
+	kr.sign(edPub, []byte("x"), 0, req)
+	ageApprovals(kr, 50*time.Second, 50*time.Second)
+	kr.sign(edPub, []byte("x"), 0, req) // refreshes the window
+	kr.mu.Lock()
+	for k, a := range kr.approvals {
+		a.lastUsed = time.Now().Add(-50 * time.Second)
+		kr.approvals[k] = a
+	}
+	kr.mu.Unlock()
+	kr.sign(edPub, []byte("x"), 0, req) // 100 s after Allow, 50 s after last use
+
+	if prompts != 1 {
+		t.Errorf("each use must extend the grace period, got %d prompts", prompts)
+	}
+}
+
+func TestKeyring_ConfirmMaxCapsSlidingGrace(t *testing.T) {
+	edKey, edPub := ed25519PEM(t)
+	prompts := 0
+	kr := NewKeyring(func(SignRequest) bool { prompts++; return true })
+	kr.Load("v1", []vault.Entry{{Name: "ssh/id", Value: edKey}}, LoadOptions{TTL: 2 * time.Hour, Confirm: true, ConfirmGrace: time.Minute, ConfirmMax: time.Hour})
+	req := SignRequest{PeerPID: 10, PeerName: "/usr/bin/ssh"}
+
+	kr.sign(edPub, []byte("x"), 0, req)
+	ageApprovals(kr, 61*time.Minute, time.Second)
+	kr.sign(edPub, []byte("x"), 0, req)
+
+	if prompts != 2 {
+		t.Errorf("an approval must not outlive ConfirmMax, got %d prompts", prompts)
+	}
+}
+
+func TestKeyring_ConfirmMaxZeroKeepsFixedWindow(t *testing.T) {
+	edKey, edPub := ed25519PEM(t)
+	prompts := 0
+	kr := NewKeyring(func(SignRequest) bool { prompts++; return true })
+	kr.Load("v1", []vault.Entry{{Name: "ssh/id", Value: edKey}}, LoadOptions{TTL: time.Hour, Confirm: true, ConfirmGrace: time.Minute})
+	req := SignRequest{PeerPID: 10, PeerName: "/usr/bin/ssh"}
+
+	kr.sign(edPub, []byte("x"), 0, req)
+	ageApprovals(kr, 61*time.Second, time.Second)
+	kr.sign(edPub, []byte("x"), 0, req)
+
+	if prompts != 2 {
+		t.Errorf("without ConfirmMax the grace must count from the approval, got %d prompts", prompts)
 	}
 }

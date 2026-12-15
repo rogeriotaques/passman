@@ -19,6 +19,9 @@ const (
 	// DefaultSSHConfirmGrace (seconds) covers the few connections one git
 	// operation opens without re-asking for each of them.
 	DefaultSSHConfirmGrace = 60
+	// DefaultSSHConfirmMax (minutes) bounds an approval that keeps being
+	// extended by use, so a busy program is asked again at least hourly.
+	DefaultSSHConfirmMax = 60
 )
 
 type Config struct {
@@ -29,6 +32,7 @@ type Config struct {
 	SSHTimeout             *int   `json:"ssh_timeout,omitempty"`
 	SSHConfirm             *bool  `json:"ssh_confirm,omitempty"`
 	SSHConfirmGraceSeconds *int   `json:"ssh_confirm_grace,omitempty"`
+	SSHConfirmMaxMinutes   *int   `json:"ssh_confirm_max,omitempty"`
 	SSHUnlockPrompt        *bool  `json:"ssh_unlock_prompt,omitempty"`
 }
 
@@ -79,6 +83,15 @@ func (c *Config) SSHConfirmGrace() time.Duration {
 	return time.Duration(*c.SSHConfirmGraceSeconds) * time.Second
 }
 
+// SSHConfirmMax is the longest an approval may be extended by use; zero
+// makes the grace period count from the approval only.
+func (c *Config) SSHConfirmMax() time.Duration {
+	if c.SSHConfirmMaxMinutes == nil {
+		return DefaultSSHConfirmMax * time.Minute
+	}
+	return time.Duration(*c.SSHConfirmMaxMinutes) * time.Minute
+}
+
 // SSHUnlockPromptEnabled reports whether the agent may ask to unlock this
 // vault when an SSH client finds no keys loaded.
 func (c *Config) SSHUnlockPromptEnabled() bool {
@@ -102,6 +115,8 @@ func (c *Config) Get(key string) (string, error) {
 		return onOff(c.SSHConfirmEnabled()), nil
 	case "ssh-confirm-grace":
 		return strconv.Itoa(int(c.SSHConfirmGrace() / time.Second)), nil
+	case "ssh-confirm-max":
+		return strconv.Itoa(int(c.SSHConfirmMax() / time.Minute)), nil
 	case "ssh-unlock-prompt":
 		return onOff(c.SSHUnlockPromptEnabled()), nil
 	default:
@@ -143,6 +158,12 @@ func (c *Config) Set(key, value string) error {
 			return err
 		}
 		c.SSHConfirmGraceSeconds = &n
+	case "ssh-confirm-max":
+		n, err := parseMinutes(key, value)
+		if err != nil {
+			return err
+		}
+		c.SSHConfirmMaxMinutes = &n
 	case "ssh-unlock-prompt":
 		on, err := parseOnOff(key, value)
 		if err != nil {
@@ -189,5 +210,5 @@ func parseNonNegative(key, value, unit string) (int, error) {
 }
 
 func ConfigKeys() []string {
-	return []string{"auto-sync", "session-timeout", "git", "ssh-timeout", "ssh-confirm", "ssh-confirm-grace", "ssh-unlock-prompt"}
+	return []string{"auto-sync", "session-timeout", "git", "ssh-timeout", "ssh-confirm", "ssh-confirm-grace", "ssh-confirm-max", "ssh-unlock-prompt"}
 }

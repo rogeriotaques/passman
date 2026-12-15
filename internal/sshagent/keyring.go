@@ -54,11 +54,14 @@ type Confirmer func(req SignRequest) bool
 // LoadOptions control how long a vault's keys stay loaded and whether each
 // signature needs confirmation. ConfirmGrace lets a program that was just
 // allowed to use a key sign again without a new prompt for that long; zero
-// asks every time.
+// asks every time. With ConfirmMax set, every use restarts the grace period,
+// but an approval never outlives ConfirmMax; zero counts the grace from the
+// approval only.
 type LoadOptions struct {
 	TTL          time.Duration
 	Confirm      bool
 	ConfirmGrace time.Duration
+	ConfirmMax   time.Duration
 }
 
 type loadedKey struct {
@@ -66,6 +69,20 @@ type loadedKey struct {
 	signer  ssh.Signer
 	confirm bool
 	grace   time.Duration
+	max     time.Duration
+}
+
+type approval struct {
+	granted  time.Time
+	lastUsed time.Time
+}
+
+// valid reports whether the approval still covers a request at now.
+func (a approval) valid(now time.Time, grace, max time.Duration) bool {
+	if max <= 0 {
+		return now.Sub(a.granted) < grace
+	}
+	return now.Sub(a.lastUsed) < grace && now.Sub(a.granted) < max
 }
 
 // approvalKey identifies "this program may use this key": the peer's
@@ -86,7 +103,7 @@ type source struct {
 type Keyring struct {
 	mu        sync.Mutex
 	sources   map[string]*source
-	approvals map[approvalKey]time.Time
+	approvals map[approvalKey]approval
 	confirm   Confirmer
 
 	// OnEmpty, when set, runs before List returns an empty result. The agent
@@ -97,7 +114,7 @@ type Keyring struct {
 func NewKeyring(confirm Confirmer) *Keyring {
 	return &Keyring{
 		sources:   make(map[string]*source),
-		approvals: make(map[approvalKey]time.Time),
+		approvals: make(map[approvalKey]approval),
 		confirm:   confirm,
 	}
 }
@@ -112,7 +129,7 @@ func (k *Keyring) Load(src string, entries []vault.Entry, opts LoadOptions) int 
 		if !ok {
 			continue
 		}
-		keys = append(keys, loadedKey{name: e.Name, signer: signer, confirm: opts.Confirm, grace: opts.ConfirmGrace})
+		keys = append(keys, loadedKey{name: e.Name, signer: signer, confirm: opts.Confirm, grace: opts.ConfirmGrace, max: opts.ConfirmMax})
 	}
 	sort.Slice(keys, func(i, j int) bool { return keys[i].name < keys[j].name })
 
@@ -180,7 +197,7 @@ func (k *Keyring) Clear() {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.sources = make(map[string]*source)
-	k.approvals = make(map[approvalKey]time.Time)
+	k.approvals = make(map[approvalKey]approval)
 }
 
 // Empty reports whether no keys are loaded.
@@ -254,7 +271,7 @@ func (k *Keyring) sign(key ssh.PublicKey, data []byte, flags agent.SignatureFlag
 		if lk.confirm {
 			req.KeyName = lk.name
 			req.Fingerprint = ssh.FingerprintSHA256(pub)
-			if !k.approved(req, lk.grace) {
+			if !k.approved(req, lk.grace, lk.max) {
 				return nil, ErrDenied
 			}
 		}
@@ -266,17 +283,21 @@ func (k *Keyring) sign(key ssh.PublicKey, data []byte, flags agent.SignatureFlag
 // approved asks the confirmer, honouring a still-valid approval for the same
 // program and key when a grace period is configured. A denial revokes any
 // earlier approval.
-func (k *Keyring) approved(req SignRequest, grace time.Duration) bool {
+func (k *Keyring) approved(req SignRequest, grace, max time.Duration) bool {
 	key := approvalKey{fingerprint: req.Fingerprint, peer: req.PeerName}
 	useGrace := grace > 0 && req.PeerName != ""
 
 	if useGrace {
 		k.mu.Lock()
-		granted, ok := k.approvals[key]
-		k.mu.Unlock()
-		if ok && time.Since(granted) < grace {
+		a, ok := k.approvals[key]
+		now := time.Now()
+		if ok && a.valid(now, grace, max) {
+			a.lastUsed = now
+			k.approvals[key] = a
+			k.mu.Unlock()
 			return true
 		}
+		k.mu.Unlock()
 	}
 
 	ok := k.confirm != nil && k.confirm(req)
@@ -284,7 +305,8 @@ func (k *Keyring) approved(req SignRequest, grace time.Duration) bool {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if ok && useGrace {
-		k.approvals[key] = time.Now()
+		now := time.Now()
+		k.approvals[key] = approval{granted: now, lastUsed: now}
 	} else {
 		delete(k.approvals, key)
 	}

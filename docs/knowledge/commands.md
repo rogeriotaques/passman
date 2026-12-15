@@ -63,6 +63,7 @@ Simple key-value. Name is case-insensitive for lookup. Value is the secret.
 | `ssh-timeout` | minutes | `480` | How long the agent serves the vault's SSH keys (0 disables) |
 | `ssh-confirm` | `on`/`off` | `on` | Dialog approval before SSH signatures |
 | `ssh-confirm-grace` | seconds | `60` | Approval reuse window per (program, key); 0 asks every time |
+| `ssh-confirm-max` | minutes | `60` | Hard cap for an approval the grace keeps extending; 0 disables sliding |
 | `ssh-unlock-prompt` | `on`/`off` | `on` | Agent may ask to unlock the vault when ssh finds no keys |
 
 ## Entry naming for SSH

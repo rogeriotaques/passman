@@ -238,6 +238,7 @@ func (s *Server) loadSSHKeys(vaultPath string, password []byte) {
 		TTL:          cfg.SSHKeyTTL(),
 		Confirm:      cfg.SSHConfirmEnabled(),
 		ConfirmGrace: cfg.SSHConfirmGrace(),
+		ConfirmMax:   cfg.SSHConfirmMax(),
 	})
 
 	pw := make([]byte, len(password))

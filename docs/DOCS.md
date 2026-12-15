@@ -236,6 +236,7 @@ passman vault config session-timeout 30
 | `ssh-timeout` | minutes | `480` | Minutes the agent serves this vault's SSH keys after an unlock (0 disables SSH keys for the vault) |
 | `ssh-confirm` | `on` / `off` | `on` | Ask for approval (dialog) before SSH signatures |
 | `ssh-confirm-grace` | seconds | `60` | After an approval, the same program may use the same key without asking for this long (0 asks every time) |
+| `ssh-confirm-max` | minutes | `60` | Each use restarts the grace period, but an approval never lasts longer than this (0: the grace counts from the approval only) |
 | `ssh-unlock-prompt` | `on` / `off` | `on` | Let the agent offer to unlock this vault (dialog) when ssh finds no keys loaded |
 
 ---
@@ -455,8 +456,10 @@ The same background agent serves the SSH agent protocol on
   `ssh-confirm on` (the default) a signature pops a Deny/Allow dialog naming
   the requesting process and the key. One approval covers the same program
   (same executable path, e.g. `/usr/bin/ssh`) and key for `ssh-confirm-grace`
-  seconds, so a `git pull && git push` asks once, not three times. A denial
-  revokes the approval; `passman lock` clears them all.
+  seconds, so a `git pull && git push` asks once, not three times. Every use
+  restarts that window, up to `ssh-confirm-max` minutes after the approval,
+  so steady work is not interrupted while an idle approval still lapses
+  quickly. A denial revokes the approval; `passman lock` clears them all.
 - If ssh asks for keys while none are loaded, the agent offers to unlock the
   default vault through a dialog. That unlock loads SSH keys only: the master
   password is not cached for other commands, so a program connecting to the

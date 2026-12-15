@@ -1,5 +1,12 @@
 # Work Log
 
+## 2026-12-15: Sliding SSH approval grace (0.5.0)
+
+- **Why**: the user still saw too many Allow dialogs; the 60 s grace counted from the click, so steady work kept re-prompting.
+- **Change**: approvals store `{granted, lastUsed}`. With `LoadOptions.ConfirmMax > 0` an approval is valid while `now-lastUsed < grace` **and** `now-granted < max`; each covered use refreshes `lastUsed`. `ConfirmMax 0` keeps the old fixed window. New config `ssh-confirm-max` (minutes, default 60) wired through `Server.Store`.
+- **Tests**: `TestKeyring_ConfirmGraceSlidesWithUse`, `TestKeyring_ConfirmMaxCapsSlidingGrace`, `TestKeyring_ConfirmMaxZeroKeepsFixedWindow`, `TestConfig_SSHConfirmMax`; `ageApprovals` test helper replaces the inline map rewrites.
+- **Also**: the user's `~/.ssh` keys (`id_ed25519`, `wovn-west.pem`, `rogerio-wovn.pem`) were moved into the vault; `~/.ssh/config` dropped `UseKeychain`/`AddKeysToAgent` (the latter made ssh try `Add` on this agent, which shows up as a refused operation).
+
 ## 2026-11-18: SSH agent + SSH_ASKPASS (0.4.0)
 
 - **Why**: a security review found three unencrypted SSH private keys in `~/.ssh` (GitHub + bastions, two AWS `.pem`). Instead of 1Password's SSH agent, passman now plays that role: keys live in the vault, ssh gets signatures only.
