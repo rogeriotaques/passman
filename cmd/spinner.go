@@ -40,7 +40,9 @@ func paint(color bool, code, s string) string {
 }
 
 func (p *progress) next() {
-	if p.steps > 0 {
+	if p.steps == 0 {
+		fmt.Fprintln(p.out)
+	} else {
 		fmt.Fprintf(p.out, "%s\n", paint(p.color, ansiDim, "│"))
 	}
 	p.steps++
@@ -49,6 +51,10 @@ func (p *progress) next() {
 func (p *progress) line(msg string) {
 	p.next()
 	fmt.Fprintf(p.out, "%s %s\n", paint(p.color, ansiGreen, "✓"), msg)
+}
+
+func (p *progress) end() {
+	fmt.Fprintln(p.out)
 }
 
 func (p *progress) start(msg string) *spinner {

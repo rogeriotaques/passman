@@ -7,6 +7,7 @@
 - **Tests** (`cmd/upgrade_test.go`): updated upgrade expectations (new copy, no ANSI/spinner when not interactive, no output on missing git) and added `TestProgress_*` (spinner animation + completion, plain glyph layout, fail clears spinner once).
 - **Docs**: `docs/DOCS.md` upgrade section, `docs/knowledge/commands.md` DRY helpers.
 - **Released**: commit `b01b304` pushed to `master`, tagged and released `v0.8.0`; installed binary left for the user to upgrade manually with `passman upgrade`.
+- **0.8.1 follow-up**: output wrapped in empty lines (`progress.next` prints a blank line before the first step; `progress.end` prints one after the last line), tests updated, released `v0.8.1`.
 
 ## 2026-12-15: `passman unlock` (0.7.0)
 

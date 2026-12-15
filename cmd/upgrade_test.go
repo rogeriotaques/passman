@@ -66,6 +66,12 @@ func TestUpgrade_AlreadyUpToDate(t *testing.T) {
 	if strings.Contains(output, "Current version") {
 		t.Errorf("expected no standalone current version line, got: %s", output)
 	}
+	if !strings.HasPrefix(output, "\n✓") {
+		t.Errorf("expected a blank line before the first step, got: %q", output)
+	}
+	if !strings.HasSuffix(output, "\n\n") {
+		t.Errorf("expected a blank line after the last line, got: %q", output)
+	}
 }
 
 func TestUpgrade_MissingGit(t *testing.T) {
@@ -193,8 +199,9 @@ func TestProgress_NoColorKeepsGlyphs(t *testing.T) {
 	p := newProgress(&out, false, false)
 	p.line("One.")
 	p.line("Two.")
+	p.end()
 
-	want := "✓ One.\n│\n✓ Two.\n"
+	want := "\n✓ One.\n│\n✓ Two.\n\n"
 	if out.String() != want {
 		t.Errorf("expected %q, got %q", want, out.String())
 	}

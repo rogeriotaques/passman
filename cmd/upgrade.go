@@ -40,27 +40,32 @@ func runUpgrade(cmd *cobra.Command, args []string) error {
 	latestVersion, err := fetchLatestVersion(repoURL)
 	if err != nil {
 		check.fail()
+		ui.end()
 		return fmt.Errorf("failed to check latest version: %w", err)
 	}
 	if latestVersion == "" {
 		check.fail()
+		ui.end()
 		return fmt.Errorf("could not determine latest version")
 	}
 	check.finish()
 
 	if version == latestVersion {
 		ui.line("Passman is up to date.")
+		ui.end()
 		return nil
 	}
 
 	update := ui.start(fmt.Sprintf("Updating from %s to %s", version, latestVersion))
 	if err := performUpgrade(); err != nil {
 		update.fail()
+		ui.end()
 		return err
 	}
 	update.finish()
 
 	ui.line("Done.")
+	ui.end()
 	return nil
 }
 
