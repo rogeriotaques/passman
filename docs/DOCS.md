@@ -26,8 +26,8 @@ passman secret list [query...] [--vault vault-name]
 # Remove a secret by its name
 passman secret remove [secret-name] [--vault vault-name]
 
-# Export secrets or inject them into a command
-passman secret export [secret-name] [--vault vault-name] [--eval]
+# Export secrets to a file or inject them into a command (never prints by default)
+passman secret export [secret-name] [--vault vault-name] (-o <file> [--force] | --eval -- <command...> | --print [--eval])
 
 # Import a CSV or .env file
 passman secret import file.csv|.env [--vault vault-name] [--replace]
@@ -146,17 +146,30 @@ passman secret remove secret-name --vault work
 
 ### secret export
 
-Export entries as shell variables, or inject them into a command with `--eval`.
+Export entries as shell variables to a file, or inject them into a command with `--eval`.
+Secret values are **never written to stdout unless `--print` is passed**, so a bare
+`passman secret export` (or a mistyped flag) cannot leak secrets into the terminal,
+scrollback, or an agent's transcript. `--help`/`-h` only shows usage and never unlocks the vault.
 
 ```bash
-passman secret export github > .env
-passman secret export github --vault work > .env
+passman secret export github -o .env                    # write KEY='value' lines, mode 0600
+passman secret export github --vault work -o .env --force   # overwrite an existing file
 passman secret export github [--vault work] --eval -- ./deploy.sh
+eval "$(passman secret export github --eval --print)"   # explicit opt-in to stdout
 ```
 
-Entry names are converted to `SCREAMING_SNAKE_CASE`. When `--eval` flag is passed,
-secrets are injected as environment variables. Existing environment variables are
-preserved, and new ones are injected on top.
+| Flag | Meaning |
+|------|---------|
+| `-o, --output <file>` | Write to `<file>` (atomic, mode 0600). Refuses to overwrite unless `--force` |
+| `-f, --force` | Overwrite an existing `--output` file |
+| `--eval -- <command...>` | Run the command with the secrets injected into its environment |
+| `-p, --print` | Print values to stdout; with `--eval`, as `export KEY='value'` statements |
+
+Exactly one destination (`--output`, `--eval -- <command>`, or `--print`) is required.
+Unknown flags and extra arguments are rejected before the vault is unlocked.
+
+Entry names are converted to `SCREAMING_SNAKE_CASE`. With `--eval -- <command>`, existing
+environment variables are preserved, and new ones are injected on top.
 
 ---
 

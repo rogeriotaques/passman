@@ -11,7 +11,7 @@ specific vault (default: "default").
 | `secret get` | `cmd/get.go` | Retrieve a secret (clipboard or stdout) |
 | `secret list` | `cmd/list.go` | List/search entries with interactive selector |
 | `secret remove` | `cmd/remove.go` | Remove a secret by name |
-| `secret export` | `cmd/export.go` | Export secrets as env vars or inject into subprocess |
+| `secret export` | `cmd/export.go` | Export secrets to a 0600 file (`-o`), inject into a subprocess (`--eval --`), or print with explicit `--print` |
 | `secret import` | `cmd/import.go` | Import from .env or .csv files |
 | `vault init` | `cmd/init.go` | Create a new encrypted vault |
 | `vault list` | `cmd/vault_list.go` | List all vault names |

@@ -1,5 +1,13 @@
 # Work Log
 
+## 2026-12-15: `secret export` no longer prints secrets by default (0.6.0)
+
+- **Bug**: `secret export` uses `DisableFlagParsing`, and `parseExportArgs` silently skipped `--help`/`-h` and every unknown flag, so `passman secret export --help` (or `-h`, or a typo like `--hlep`) unlocked the vault and printed every secret. A bare `secret export` also dumped all values to stdout — easy to leak into scrollback, logs, or an agent transcript. Also, `--vault <name>` made `<name>` the secret filter (`export --vault work` exported nothing).
+- **Fix** (`cmd/export.go`): args parsed into `exportOptions`; `-h/--help` shows usage before touching the vault; unknown flags / extra positional args error. Exactly one destination required: `-o/--output <file>` (atomic temp+rename, 0600, refuses existing file unless `-f/--force`, prints only a count), `--eval -- <cmd>` (unchanged), or `-p/--print` (explicit opt-in, mirrors `get --print`; with `--eval` emits `export` lines). `--eval` alone now errors (use `--eval --print`). Removed `shellQuoteKV`/`argsAfterDash`.
+- **Breaking**: `passman secret export > .env` → `passman secret export -o .env` (or add `--print`); `eval "$(passman secret export --eval)"` → add `--print`.
+- **Tests**: `TestExport_NeverPrintsValuesWithoutOptIn` (help, -h, typo, bare, --eval, --vault), `TestExport_HelpShowsUsage`, `TestExport_NoDestination_Errors`, `TestExport_UnknownFlag_Errors`, `TestExport_ConflictingDestinations_Error`, `TestExport_Output_*`, `TestExport_VaultFlagValueIsNotAFilter`; existing export tests now pass `--print`.
+- **Deployed**: installed to `~/.local/bin/passman` (the binary on `PATH`; `/usr/local/bin/passman` no longer exists), tagged and released `v0.6.0`. `~/.zshrc` only runs `passman ssh env`, which is unaffected.
+
 ## 2026-12-15: Sliding SSH approval grace (0.5.0)
 
 - **Why**: the user still saw too many Allow dialogs; the 60 s grace counted from the click, so steady work kept re-prompting.

@@ -1,9 +1,11 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -12,14 +14,43 @@ import (
 )
 
 var exportCmd = &cobra.Command{
-	Use:                "export [secret-name] [--eval] [-- command...]",
-	Short:              "Export secrets as environment variables",
+	Use:   "export [secret-name] (--output <file> | --eval -- <command...> | --print)",
+	Short: "Export secrets as environment variables",
+	Long: `Export secrets as environment variables.
+
+Secret values are never written to the terminal by default. Pick a destination:
+
+  -o, --output <file>   write KEY='value' lines to <file> (mode 0600)
+      --eval -- <cmd>   run <cmd> with the secrets injected into its environment
+  -p, --print           print the values to stdout (explicit opt-in)
+
+Other flags:
+      --eval            with --print, emit "export KEY='value'" statements
+  -f, --force           overwrite an existing --output file
+      --vault <name>    vault to read from`,
+	Example: `  passman secret export github -o .env
+  passman secret export github --vault work --eval -- ./deploy.sh
+  eval "$(passman secret export github --eval --print)"`,
 	DisableFlagParsing: true,
 	RunE: func(cmd *cobra.Command, rawArgs []string) error {
-		secretName, evalMode, subCmd := parseExportArgs(rawArgs)
+		opts, err := parseExportArgs(rawArgs)
+		if err != nil {
+			return err
+		}
+		if opts.help {
+			cmd.SetOut(app.Out)
+			return cmd.Help()
+		}
+		if err := opts.validate(); err != nil {
+			return err
+		}
+		if opts.output != "" && !opts.force {
+			if _, err := os.Lstat(opts.output); err == nil {
+				return fmt.Errorf("output file %s already exists (use --force to overwrite)", opts.output)
+			}
+		}
 
-		// Re-parse known flags that were consumed above
-		if err := cmd.Root().PersistentFlags().Parse(extractFlags(rawArgs)); err != nil {
+		if err := cmd.Root().PersistentFlags().Parse(opts.rootFlags); err != nil {
 			return err
 		}
 
@@ -29,96 +60,157 @@ var exportCmd = &cobra.Command{
 		}
 		defer vault.ZeroBytes(password)
 
-		var entries []vault.Entry
-		if secretName != "" {
-			entries = v.Search(secretName)
-		} else {
-			entries = v.Search("")
-		}
+		entries := v.Search(opts.secretName)
 
-		if evalMode {
-			return exportEval(entries, subCmd)
-		}
-
-		for _, e := range entries {
-			envName := toEnvVar(e.Name)
-			if envName == "" {
-				continue
+		switch {
+		case len(opts.command) > 0:
+			return runWithSecrets(entries, opts.command)
+		case opts.output != "":
+			n, err := writeEnvFile(opts.output, entries)
+			if err != nil {
+				return err
 			}
-			fmt.Fprintf(app.Out, "%s='%s'\n", envName, shellEscape(e.Value))
+			fmt.Fprintf(app.Out, "Exported %d secret(s) to %s\n", n, opts.output)
+			return nil
+		default:
+			prefix := ""
+			if opts.eval {
+				prefix = "export "
+			}
+			for _, line := range envLines(entries) {
+				fmt.Fprintln(app.Out, prefix+line)
+			}
+			return nil
 		}
-		return nil
 	},
 }
 
-func parseExportArgs(args []string) (secretName string, evalMode bool, subCmd []string) {
-	dashIdx := -1
-	for i, a := range args {
-		if a == "--" {
-			dashIdx = i
-			break
-		}
-	}
-
-	var beforeDash []string
-	if dashIdx >= 0 {
-		beforeDash = args[:dashIdx]
-		subCmd = args[dashIdx+1:]
-	} else {
-		beforeDash = args
-	}
-
-	for _, a := range beforeDash {
-		switch {
-		case a == "--eval":
-			evalMode = true
-		case a == "--help" || a == "-h":
-			continue
-		case strings.HasPrefix(a, "--vault") || strings.HasPrefix(a, "-"):
-			continue
-		default:
-			if secretName == "" {
-				secretName = a
-			}
-		}
-	}
-	return
+type exportOptions struct {
+	secretName string
+	output     string
+	eval       bool
+	print      bool
+	force      bool
+	help       bool
+	command    []string
+	rootFlags  []string
 }
 
-func extractFlags(args []string) []string {
-	var flags []string
+func parseExportArgs(args []string) (exportOptions, error) {
+	var opts exportOptions
 	for i := 0; i < len(args); i++ {
-		if args[i] == "--" {
-			break
-		}
-		if args[i] == "--vault" && i+1 < len(args) {
-			flags = append(flags, args[i], args[i+1])
+		a := args[i]
+		switch {
+		case a == "--":
+			opts.command = args[i+1:]
+			return opts, nil
+		case a == "-h" || a == "--help":
+			opts.help = true
+		case a == "--eval":
+			opts.eval = true
+		case a == "-p" || a == "--print":
+			opts.print = true
+		case a == "-f" || a == "--force":
+			opts.force = true
+		case a == "-o" || a == "--output" || a == "--vault":
+			if i+1 >= len(args) || args[i+1] == "--" {
+				return opts, fmt.Errorf("flag needs an argument: %s", a)
+			}
 			i++
-		} else if strings.HasPrefix(args[i], "--vault=") {
-			flags = append(flags, args[i])
+			if a == "--vault" {
+				opts.rootFlags = append(opts.rootFlags, a, args[i])
+			} else {
+				opts.output = args[i]
+			}
+		case strings.HasPrefix(a, "--output="):
+			opts.output = strings.TrimPrefix(a, "--output=")
+		case strings.HasPrefix(a, "--vault="):
+			opts.rootFlags = append(opts.rootFlags, a)
+		case strings.HasPrefix(a, "-"):
+			return opts, fmt.Errorf("unknown flag: %s", a)
+		case opts.secretName == "":
+			opts.secretName = a
+		default:
+			return opts, fmt.Errorf("unexpected argument %q (only one secret name is allowed)", a)
 		}
 	}
-	return flags
+	return opts, nil
 }
 
-func exportEval(entries []vault.Entry, command []string) error {
-	injected := make([]string, 0, len(entries))
+func (o exportOptions) validate() error {
+	destinations := 0
+	if len(o.command) > 0 {
+		destinations++
+	}
+	if o.output != "" {
+		destinations++
+	}
+	if o.print {
+		destinations++
+	}
+	switch {
+	case destinations == 0 && o.eval:
+		return errors.New("--eval needs a command after --, or --print to emit export statements")
+	case destinations == 0:
+		return errors.New("refusing to print secrets to the terminal: use --output <file>, --eval -- <command>, or --print")
+	case destinations > 1:
+		return errors.New("use only one of --output, --print, or --eval -- <command>")
+	case len(o.command) > 0 && !o.eval:
+		return errors.New("a command after -- requires --eval")
+	case o.output != "" && o.eval:
+		return errors.New("--eval cannot be combined with --output")
+	}
+	return nil
+}
+
+func envLines(entries []vault.Entry) []string {
+	lines := make([]string, 0, len(entries))
 	for _, e := range entries {
 		envName := toEnvVar(e.Name)
 		if envName == "" {
 			continue
 		}
-		injected = append(injected, envName+"="+e.Value)
+		lines = append(lines, fmt.Sprintf("%s='%s'", envName, shellEscape(e.Value)))
+	}
+	return lines
+}
+
+func writeEnvFile(path string, entries []vault.Entry) (int, error) {
+	lines := envLines(entries)
+	var content strings.Builder
+	for _, l := range lines {
+		content.WriteString(l)
+		content.WriteByte('\n')
 	}
 
-	env := os.Environ()
-	env = append(env, injected...)
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return 0, fmt.Errorf("create %s: %w", path, err)
+	}
+	defer os.Remove(tmp.Name())
+	if err := tmp.Chmod(0600); err != nil {
+		tmp.Close()
+		return 0, fmt.Errorf("create %s: %w", path, err)
+	}
+	if _, err := tmp.WriteString(content.String()); err != nil {
+		tmp.Close()
+		return 0, fmt.Errorf("write %s: %w", path, err)
+	}
+	if err := tmp.Close(); err != nil {
+		return 0, fmt.Errorf("write %s: %w", path, err)
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return 0, fmt.Errorf("write %s: %w", path, err)
+	}
+	return len(lines), nil
+}
 
-	if len(command) == 0 {
-		for _, kv := range injected {
-			fmt.Fprintf(app.Out, "export %s\n", shellQuoteKV(kv))
+func runWithSecrets(entries []vault.Entry, command []string) error {
+	env := os.Environ()
+	for _, e := range entries {
+		if envName := toEnvVar(e.Name); envName != "" {
+			env = append(env, envName+"="+e.Value)
 		}
-		return nil
 	}
 
 	child := exec.Command(command[0], command[1:]...)
@@ -132,15 +224,6 @@ func exportEval(entries []vault.Entry, command []string) error {
 			os.Exit(exitErr.ExitCode())
 		}
 		return err
-	}
-	return nil
-}
-
-func argsAfterDash(args []string) []string {
-	for i, a := range args {
-		if a == "--" {
-			return args[i+1:]
-		}
 	}
 	return nil
 }
@@ -163,14 +246,6 @@ func toEnvVar(name string) string {
 
 func shellEscape(s string) string {
 	return strings.ReplaceAll(s, "'", "'\"'\"'")
-}
-
-func shellQuoteKV(kv string) string {
-	idx := strings.IndexByte(kv, '=')
-	if idx < 0 {
-		return kv
-	}
-	return kv[:idx+1] + "'" + shellEscape(kv[idx+1:]) + "'"
 }
 
 func init() {

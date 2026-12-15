@@ -588,7 +588,7 @@ func TestExport_AllEntries(t *testing.T) {
 	setInput("masterpass\n")
 	out.Reset()
 	resetFlags()
-	err := runCmd("secret", "export")
+	err := runCmd("secret", "export", "--print")
 	if err != nil {
 		t.Fatalf("export: %v", err)
 	}
@@ -616,7 +616,7 @@ func TestExport_FilterByName(t *testing.T) {
 	setInput("masterpass\n")
 	out.Reset()
 	resetFlags()
-	err := runCmd("secret", "export", "aws")
+	err := runCmd("secret", "export", "aws", "--print")
 	if err != nil {
 		t.Fatalf("export: %v", err)
 	}
@@ -639,7 +639,7 @@ func TestExport_ShellEscape(t *testing.T) {
 	setInput("masterpass\n")
 	out.Reset()
 	resetFlags()
-	err := runCmd("secret", "export")
+	err := runCmd("secret", "export", "--print")
 	if err != nil {
 		t.Fatalf("export: %v", err)
 	}
@@ -670,7 +670,7 @@ func TestExport_Eval_WithCommand(t *testing.T) {
 	}
 }
 
-func TestExport_Eval_NoCommand_PrintsExportStatements(t *testing.T) {
+func TestExport_Eval_Print_PrintsExportStatements(t *testing.T) {
 	out, _, _ := setupTestApp(t, "\n")
 	_ = runCmd("vault", "init")
 
@@ -679,12 +679,153 @@ func TestExport_Eval_NoCommand_PrintsExportStatements(t *testing.T) {
 
 	out.Reset()
 	setInput("")
-	err := runCmd("secret", "export", "--eval")
+	err := runCmd("secret", "export", "--eval", "--print")
 	if err != nil {
-		t.Fatalf("export --eval: %v", err)
+		t.Fatalf("export --eval --print: %v", err)
 	}
 	if !strings.Contains(out.String(), "export AWS_KEY='secret123'") {
 		t.Errorf("expected export statement, got %q", out.String())
+	}
+}
+
+// setupExportVault creates a passwordless vault holding aws-key=secret123.
+func setupExportVault(t *testing.T) (*bytes.Buffer, *bytes.Buffer) {
+	t.Helper()
+	out, errOut, _ := setupTestApp(t, "\n")
+	_ = runCmd("vault", "init")
+	setInput("secret123\n")
+	_ = runCmd("secret", "add", "aws-key")
+	out.Reset()
+	errOut.Reset()
+	setInput("")
+	return out, errOut
+}
+
+func TestExport_NeverPrintsValuesWithoutOptIn(t *testing.T) {
+	cases := [][]string{
+		{},
+		{"aws"},
+		{"--help"},
+		{"-h"},
+		{"aws", "--help"},
+		{"--eval"},
+		{"--hlep"},
+		{"--vault", "default"},
+	}
+	for _, extra := range cases {
+		out, errOut := setupExportVault(t)
+		err := runCmd(append([]string{"secret", "export"}, extra...)...)
+		all := out.String() + errOut.String()
+		if err != nil {
+			all += err.Error()
+		}
+		if strings.Contains(all, "secret123") {
+			t.Errorf("export %v leaked the secret value: %q", extra, all)
+		}
+	}
+}
+
+func TestExport_HelpShowsUsage(t *testing.T) {
+	for _, flag := range []string{"--help", "-h"} {
+		out, _ := setupExportVault(t)
+		if err := runCmd("secret", "export", flag); err != nil {
+			t.Fatalf("export %s: %v", flag, err)
+		}
+		if !strings.Contains(out.String(), "--output") {
+			t.Errorf("export %s: expected usage, got %q", flag, out.String())
+		}
+	}
+}
+
+func TestExport_NoDestination_Errors(t *testing.T) {
+	setupExportVault(t)
+	err := runCmd("secret", "export")
+	if err == nil || !strings.Contains(err.Error(), "refusing to print") {
+		t.Errorf("expected refusal, got %v", err)
+	}
+}
+
+func TestExport_UnknownFlag_Errors(t *testing.T) {
+	setupExportVault(t)
+	err := runCmd("secret", "export", "--hlep")
+	if err == nil || !strings.Contains(err.Error(), "unknown flag") {
+		t.Errorf("expected unknown flag error, got %v", err)
+	}
+}
+
+func TestExport_ConflictingDestinations_Error(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "out.env")
+	cases := [][]string{
+		{"--print", "--output", file},
+		{"--eval", "--output", file},
+		{"--print", "--eval", "--", "true"},
+		{"--", "true"},
+	}
+	for _, extra := range cases {
+		setupExportVault(t)
+		if err := runCmd(append([]string{"secret", "export"}, extra...)...); err == nil {
+			t.Errorf("export %v: expected error", extra)
+		}
+	}
+}
+
+func TestExport_Output_WritesFileWithoutPrinting(t *testing.T) {
+	out, errOut := setupExportVault(t)
+	file := filepath.Join(t.TempDir(), "out.env")
+
+	if err := runCmd("secret", "export", "-o", file); err != nil {
+		t.Fatalf("export -o: %v", err)
+	}
+	if strings.Contains(out.String()+errOut.String(), "secret123") {
+		t.Errorf("export -o printed the value: %q", out.String()+errOut.String())
+	}
+	if !strings.Contains(out.String(), "Exported 1 secret(s)") {
+		t.Errorf("expected summary, got %q", out.String())
+	}
+	data, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatalf("read output: %v", err)
+	}
+	if string(data) != "AWS_KEY='secret123'\n" {
+		t.Errorf("unexpected file content %q", data)
+	}
+	info, _ := os.Stat(file)
+	if perm := info.Mode().Perm(); perm != 0600 {
+		t.Errorf("expected mode 0600, got %o", perm)
+	}
+}
+
+func TestExport_Output_RefusesOverwriteWithoutForce(t *testing.T) {
+	setupExportVault(t)
+	file := filepath.Join(t.TempDir(), "out.env")
+	os.WriteFile(file, []byte("KEEP=1\n"), 0644)
+
+	err := runCmd("secret", "export", "--output="+file)
+	if err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("expected overwrite refusal, got %v", err)
+	}
+	if data, _ := os.ReadFile(file); string(data) != "KEEP=1\n" {
+		t.Errorf("file was modified: %q", data)
+	}
+
+	if err := runCmd("secret", "export", "-o", file, "--force"); err != nil {
+		t.Fatalf("export --force: %v", err)
+	}
+	if data, _ := os.ReadFile(file); string(data) != "AWS_KEY='secret123'\n" {
+		t.Errorf("unexpected file content %q", data)
+	}
+	if info, _ := os.Stat(file); info.Mode().Perm() != 0600 {
+		t.Errorf("expected mode 0600, got %o", info.Mode().Perm())
+	}
+}
+
+func TestExport_VaultFlagValueIsNotAFilter(t *testing.T) {
+	out, _ := setupExportVault(t)
+	if err := runCmd("secret", "export", "--vault", "default", "--print"); err != nil {
+		t.Fatalf("export --vault default --print: %v", err)
+	}
+	if !strings.Contains(out.String(), "AWS_KEY='secret123'") {
+		t.Errorf("--vault value was treated as a filter: %q", out.String())
 	}
 }
 

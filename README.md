@@ -39,8 +39,8 @@ passman secret remove [secret-name] [--vault vault-name]
 # Generate a random password
 passman generate [--length <n>] [--no-symbols]
 
-# Export secrets as environment variables or inject with --eval
-passman secret export [secret-name] [--vault vault-name] [--eval]
+# Export secrets to a .env file or inject them into a command (never prints by default)
+passman secret export [secret-name] [--vault vault-name] (-o <file> [--force] | --eval -- <command...> | --print [--eval])
 
 # Import a CSV or .env file
 passman secret import file.csv|.env [--vault vault-name] [--replace]
@@ -94,7 +94,7 @@ mv passman /usr/local/bin/
 - Background auto-sync on vault changes
 - Shell integration — inject secrets as environment variables
 - Import from .env files and CSV
-- Export to .env format
+- Export to .env files (never printed to the terminal unless `--print` is passed)
 - Multiple named vaults
 - Case-insensitive entry lookup
 - Session caching via background agent

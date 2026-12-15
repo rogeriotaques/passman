@@ -90,6 +90,10 @@
 
 ## Shell Escaping
 
+- `secret export` never writes values to stdout unless `--print` is passed; it needs an
+  explicit destination (`--output` file at 0600, `--eval -- cmd`, or `--print`). `--help`/`-h`
+  and unknown flags return before the vault is unlocked (`DisableFlagParsing` is set, so the
+  command parses its own args in `parseExportArgs`)
 - Export values are single-quoted with proper escaping
 - Prevents shell injection via secret values
 - Format: `export KEY='value'` with `'` escaped as `'"'"'`
