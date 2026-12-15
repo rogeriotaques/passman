@@ -6,6 +6,7 @@
 - **Change** (`cmd/spinner.go`, `cmd/upgrade.go`): `progress` renders steps with a braille spinner (`⠋⠙…`) in cyan that turns into a green `✓` (or red `✗` on failure); a dim `│` separates steps. Flow: `Checking for new versions...` → `Passman is up to date.` or `Updating from <old> to <new>` → `Done.` Prerequisites (`git`, `go`) checked before any output. On a terminal colors are enabled unless `NO_COLOR` is set (spinner disabled for `TERM=dumb`); without a terminal it prints plain `✓`/`│` lines with no ANSI. `git`/`go` output is captured with `CombinedOutput` and included in the error only on failure.
 - **Tests** (`cmd/upgrade_test.go`): updated upgrade expectations (new copy, no ANSI/spinner when not interactive, no output on missing git) and added `TestProgress_*` (spinner animation + completion, plain glyph layout, fail clears spinner once).
 - **Docs**: `docs/DOCS.md` upgrade section, `docs/knowledge/commands.md` DRY helpers.
+- **Released**: commit `b01b304` pushed to `master`, tagged and released `v0.8.0`; installed binary left for the user to upgrade manually with `passman upgrade`.
 
 ## 2026-12-15: `passman unlock` (0.7.0)
 
