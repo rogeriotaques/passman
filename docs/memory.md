@@ -6,7 +6,7 @@
 - **Change** (`cmd/unlock.go`): root command `unlock` (`--vault` aware, no args). It prompts (or reads a stdin line), decrypts the vault to verify the password, and caches it in the agent for `session-timeout`. It **fails** when the password cannot be cached (no socket, `session-timeout 0` — checked before prompting, agent unreachable/fails to start) so `unlock && script` never goes on to a script that will prompt anyway. Passwordless vaults succeed with "nothing to unlock". Status goes to stderr, stdout stays empty. If the vault is already unlocked, the session TTL is refreshed.
 - **Refactor** (`cmd/input.go`): `cacheInAgent` is now a best-effort wrapper around the new `storeInAgent(pw) error`; `errAgentNotConfigured`, `errSessionCacheOff`.
 - **Tests**: `cmd/unlock_test.go` (caches + no stdout, wrong password not cached, agent unavailable, auto-start, session-timeout 0 without prompt, passwordless, missing vault, `--vault` name, extra args).
-- **Not done**: `VERSION` bumped to 0.7.0, but the binary was not installed, tagged, or released.
+- **Released**: commit `7f8ce42` pushed to `master`, tagged and released `v0.7.0`. The installed `~/.local/bin/passman` was left at 0.6.0 on purpose and upgraded with `passman upgrade` (0.6.0 → 0.7.0 worked; a second run reports "Already up to date").
 
 ## 2026-12-15: `secret export` no longer prints secrets by default (0.6.0)
 
