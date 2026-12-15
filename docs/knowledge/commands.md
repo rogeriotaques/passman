@@ -43,6 +43,7 @@ the hidden `_agent` daemon stays a root command. `_agent --ssh-socket <path>
 - `sshKeyEntries()` / `describeKey()` — find private keys in a vault, format `name type fingerprint`
 - `readPassword()` — terminal, then dialog (`app.GUIPassword`), then stdin line
 - `attachTTY()` — askpass reopens `app.TTYPath` so prompts reach the terminal when stdin is redirected
+- `newProgress()` — animated step indicator (`cmd/spinner.go`, used by `upgrade`): spinner → `✓`/`✗`, dim `│` between steps, plain output without a terminal
 
 ## Entry Model
 

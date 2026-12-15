@@ -1,11 +1,13 @@
 package cmd
 
 import (
+	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestFetchLatestVersion(t *testing.T) {
@@ -52,8 +54,17 @@ func TestUpgrade_AlreadyUpToDate(t *testing.T) {
 		t.Fatalf("unexpected error: %v\nstderr: %s", err, errOut.String())
 	}
 	output := out.String()
-	if !strings.Contains(output, "Already up to date") {
-		t.Errorf("expected 'Already up to date' in output, got: %s", output)
+	if !strings.Contains(output, "Checking for new versions...") {
+		t.Errorf("expected 'Checking for new versions...' in output, got: %s", output)
+	}
+	if !strings.Contains(output, "Passman is up to date.") {
+		t.Errorf("expected 'Passman is up to date.' in output, got: %s", output)
+	}
+	if strings.Contains(output, "\033[") || strings.Contains(output, "⠋") {
+		t.Errorf("expected no spinner or ANSI codes without a terminal, got: %q", output)
+	}
+	if strings.Contains(output, "Current version") {
+		t.Errorf("expected no standalone current version line, got: %s", output)
 	}
 }
 
@@ -70,8 +81,8 @@ func TestUpgrade_MissingGit(t *testing.T) {
 	if !strings.Contains(err.Error(), "git is required") {
 		t.Errorf("expected 'git is required' error, got: %v", err)
 	}
-	if !strings.Contains(out.String(), "Current version") {
-		t.Errorf("expected current version printed, got: %s", out.String())
+	if out.Len() != 0 {
+		t.Errorf("expected no output before prerequisite check, got: %s", out.String())
 	}
 }
 
@@ -122,16 +133,19 @@ func TestUpgrade_Success(t *testing.T) {
 	}
 
 	output := out.String()
-	if !strings.Contains(output, "Current version 0.1.0") {
-		t.Errorf("expected current version in output, got: %s", output)
+	if !strings.Contains(output, "Checking for new versions...") {
+		t.Errorf("expected checking message in output, got: %s", output)
 	}
 
 	// The new version comes from the cloned repository's VERSION file
-	if !strings.Contains(output, "Updating to 0.2.0") {
-		t.Errorf("expected 'Updating to 0.2.0' message, got: %s", output)
+	if !strings.Contains(output, "Updating from 0.1.0 to 0.2.0") {
+		t.Errorf("expected 'Updating from 0.1.0 to 0.2.0' message, got: %s", output)
 	}
-	if !strings.Contains(output, "Upgraded to version 0.2.0") {
-		t.Errorf("expected 'Upgraded to version 0.2.0' message, got: %s", output)
+	if !strings.Contains(output, "Done.") {
+		t.Errorf("expected 'Done.' message, got: %s", output)
+	}
+	if strings.Contains(output, "\033[") || strings.Contains(output, "⠋") {
+		t.Errorf("expected no spinner or ANSI codes without a terminal, got: %q", output)
 	}
 
 	// Verify the binary was replaced
@@ -141,6 +155,60 @@ func TestUpgrade_Success(t *testing.T) {
 	}
 	if string(data) == "old binary" {
 		t.Error("expected binary to be replaced")
+	}
+}
+
+func TestProgress_SpinnerAnimatesAndCompletes(t *testing.T) {
+	oldInterval := spinnerInterval
+	spinnerInterval = time.Millisecond
+	defer func() { spinnerInterval = oldInterval }()
+
+	var out bytes.Buffer
+	p := newProgress(&out, true, true)
+	step := p.start("Working...")
+	time.Sleep(5 * time.Millisecond)
+	step.finish()
+	p.line("Idle.")
+
+	output := out.String()
+	if !strings.Contains(output, "⠋") && !strings.Contains(output, "⠙") && !strings.Contains(output, "⠹") {
+		t.Errorf("expected spinner frames, got: %q", output)
+	}
+	if !strings.Contains(output, "\033[36m") {
+		t.Errorf("expected colored spinner, got: %q", output)
+	}
+	if !strings.Contains(output, "\r\033[2K") {
+		t.Errorf("expected spinner line to be cleared, got: %q", output)
+	}
+	if !strings.Contains(output, "\033[32m✓\033[0m Working...") {
+		t.Errorf("expected completed step, got: %q", output)
+	}
+	if !strings.Contains(output, "\033[2m│\033[0m") {
+		t.Errorf("expected dim step separator, got: %q", output)
+	}
+}
+
+func TestProgress_NoColorKeepsGlyphs(t *testing.T) {
+	var out bytes.Buffer
+	p := newProgress(&out, false, false)
+	p.line("One.")
+	p.line("Two.")
+
+	want := "✓ One.\n│\n✓ Two.\n"
+	if out.String() != want {
+		t.Errorf("expected %q, got %q", want, out.String())
+	}
+}
+
+func TestProgress_FailClearsSpinnerLine(t *testing.T) {
+	var out bytes.Buffer
+	p := newProgress(&out, true, false)
+	step := p.start("Working...")
+	step.fail()
+
+	output := out.String()
+	if !strings.Contains(output, "✗ Working...\n") {
+		t.Errorf("expected failed step, got: %q", output)
 	}
 }
 

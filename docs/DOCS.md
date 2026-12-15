@@ -464,6 +464,8 @@ passman upgrade
 
 Requires `git` and `go` to be installed and available in your PATH.
 
+Output shows one step at a time with a spinner that turns into `✓` when the step completes: checking for new versions, updating (from the current version to the latest), then `Done.` — or `Passman is up to date.` when there is nothing to install. Without a terminal (piped output) it prints plain completed lines; set `NO_COLOR` to keep the spinner without colors. Git and Go output is shown only when a step fails.
+
 The version is read from the `VERSION` file (semver) on the `master` branch. To ship a new version, update `VERSION` before committing: the value is embedded in the binary at build time, and `upgrade` uses it to detect whether an update is available.
 
 The value must be strict semver (`MAJOR.MINOR.PATCH`, with optional pre-release/build). An invalid or empty `VERSION` makes the binary exit with an error, and `upgrade` refuses to build a clone with a bad `VERSION`.

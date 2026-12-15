@@ -25,8 +25,6 @@ var upgradeCmd = &cobra.Command{
 }
 
 func runUpgrade(cmd *cobra.Command, args []string) error {
-	fmt.Fprintf(app.Out, "• Current version %s\n", version)
-
 	if _, err := exec.LookPath("git"); err != nil {
 		return fmt.Errorf("git is required but not found in PATH")
 	}
@@ -34,23 +32,39 @@ func runUpgrade(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("go is required but not found in PATH")
 	}
 
-	fmt.Fprintln(app.Out, "• Checking new version available...")
+	interactive := app.Interactive && os.Getenv("TERM") != "dumb"
+	color := interactive && os.Getenv("NO_COLOR") == ""
+	ui := newProgress(app.Out, interactive, color)
 
+	check := ui.start("Checking for new versions...")
 	latestVersion, err := fetchLatestVersion(repoURL)
 	if err != nil {
+		check.fail()
 		return fmt.Errorf("failed to check latest version: %w", err)
 	}
 	if latestVersion == "" {
+		check.fail()
 		return fmt.Errorf("could not determine latest version")
 	}
+	check.finish()
 
 	if version == latestVersion {
-		fmt.Fprintln(app.Out, "• Already up to date.")
+		ui.line("Passman is up to date.")
 		return nil
 	}
 
-	fmt.Fprintf(app.Out, "• Updating to %s...\n", latestVersion)
+	update := ui.start(fmt.Sprintf("Updating from %s to %s", version, latestVersion))
+	if err := performUpgrade(); err != nil {
+		update.fail()
+		return err
+	}
+	update.finish()
 
+	ui.line("Done.")
+	return nil
+}
+
+func performUpgrade() error {
 	tempDir, err := os.MkdirTemp("", "passman-upgrade-*")
 	if err != nil {
 		return fmt.Errorf("failed to create temp directory: %w", err)
@@ -60,20 +74,18 @@ func runUpgrade(cmd *cobra.Command, args []string) error {
 	cloneDir := filepath.Join(tempDir, "passman")
 
 	c := exec.Command("git", "clone", "--depth", "1", "--branch", "master", repoURL, cloneDir)
-	c.Stdout = app.Out
-	c.Stderr = app.ErrOut
-	if err := c.Run(); err != nil {
-		return fmt.Errorf("failed to clone repository: %w", err)
+	out, err := c.CombinedOutput()
+	if err != nil {
+		return commandError("failed to clone repository", err, out)
 	}
 
 	newBinary := filepath.Join(tempDir, "passman-new")
 	build := exec.Command("go", "build", "-o", newBinary, ".")
 	build.Dir = cloneDir
-	build.Stdout = app.Out
-	build.Stderr = app.ErrOut
 	build.Env = append(os.Environ(), "GOOS="+runtime.GOOS, "GOARCH="+runtime.GOARCH)
-	if err := build.Run(); err != nil {
-		return fmt.Errorf("failed to build new version: %w", err)
+	out, err = build.CombinedOutput()
+	if err != nil {
+		return commandError("failed to build new version", err, out)
 	}
 
 	dest := upgradeDestPath
@@ -87,9 +99,15 @@ func runUpgrade(cmd *cobra.Command, args []string) error {
 	if err := replaceBinary(newBinary, dest); err != nil {
 		return fmt.Errorf("failed to replace current binary: %w", err)
 	}
-
-	fmt.Fprintf(app.Out, "• Done. Upgraded to version %s\n", latestVersion)
 	return nil
+}
+
+func commandError(prefix string, err error, output []byte) error {
+	msg := strings.TrimSpace(string(output))
+	if msg == "" {
+		return fmt.Errorf("%s: %w", prefix, err)
+	}
+	return fmt.Errorf("%s: %w\n%s", prefix, err, msg)
 }
 
 func fetchLatestVersion(repo string) (string, error) {
@@ -102,9 +120,9 @@ func fetchLatestVersion(repo string) (string, error) {
 
 	cloneDir := filepath.Join(tmpDir, "passman")
 	clone := exec.Command("git", "clone", "--depth", "1", "--branch", "master", repo, cloneDir)
-	clone.Stderr = os.Stderr
-	if err := clone.Run(); err != nil {
-		return "", err
+	out, err := clone.CombinedOutput()
+	if err != nil {
+		return "", commandError("clone repository", err, out)
 	}
 
 	data, err := os.ReadFile(filepath.Join(cloneDir, "VERSION"))

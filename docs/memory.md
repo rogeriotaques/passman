@@ -1,5 +1,12 @@
 # Work Log
 
+## 2026-12-16: `passman upgrade` progress UI
+
+- **Why**: `upgrade` mixed `•` status lines with git clone/build output; the user wanted smooth step output with an animated spinner that completes.
+- **Change** (`cmd/spinner.go`, `cmd/upgrade.go`): `progress` renders steps with a braille spinner (`⠋⠙…`) in cyan that turns into a green `✓` (or red `✗` on failure); a dim `│` separates steps. Flow: `Checking for new versions...` → `Passman is up to date.` or `Updating from <old> to <new>` → `Done.` Prerequisites (`git`, `go`) checked before any output. On a terminal colors are enabled unless `NO_COLOR` is set (spinner disabled for `TERM=dumb`); without a terminal it prints plain `✓`/`│` lines with no ANSI. `git`/`go` output is captured with `CombinedOutput` and included in the error only on failure.
+- **Tests** (`cmd/upgrade_test.go`): updated upgrade expectations (new copy, no ANSI/spinner when not interactive, no output on missing git) and added `TestProgress_*` (spinner animation + completion, plain glyph layout, fail clears spinner once).
+- **Docs**: `docs/DOCS.md` upgrade section, `docs/knowledge/commands.md` DRY helpers.
+
 ## 2026-12-15: `passman unlock` (0.7.0)
 
 - **Why**: scripts needed the vault unlocked first; the workaround `passman secret list` opened the interactive selector, which had to be dismissed with Ctrl+C.
