@@ -35,7 +35,7 @@ var listCmd = &cobra.Command{
 			return nil
 		}
 
-		if app.Interactive {
+		if app.Interactive && !showAll {
 			return listInteractive(v, entries)
 		}
 		return listPlain(entries, showAll, query)

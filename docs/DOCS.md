@@ -120,8 +120,9 @@ it is auto-selected. When piped, output is plain text (one name per line).
 # List 20 first entries with interactive selector
 passman secret list
 
-# List all entries with interactive selector
+# Print all entry names as plain text (no selector, no truncation)
 passman secret list --all
+passman secret list -a
 
 # List entries matching a search query with interactive selector
 passman secret list github

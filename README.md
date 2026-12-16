@@ -28,7 +28,7 @@ passman secret add [secret-name] [--vault vault-name]
 passman secret get [secret-name] [--vault vault-name]
 
 # List secret names
-passman secret list [query...] [--vault vault-name]
+passman secret list [query...] [--all] [--vault vault-name]
 
 # List all vaults
 passman vault list

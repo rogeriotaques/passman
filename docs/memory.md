@@ -1,5 +1,13 @@
 # Work Log
 
+## 2026-12-16: `secret list --all` bypasses the selector (0.8.2)
+
+- **Bug**: in a terminal, `passman secret list --all` / `-a` still opened the interactive selector (15-row window), so the full list was never printed. `--all` only affected the plain (piped) output path.
+- **Fix** (`cmd/list.go`): the selector is used only when `app.Interactive && !showAll`; `--all` always prints every name as plain text.
+- **Tests**: `TestList_AllFlag_BypassesSelector` (`--all` and `-a`, with `Interactive` on and an `*os.File` stdin so the old code reached the selector and printed nothing).
+- **Docs**: `docs/DOCS.md` and `README.md` describe `--all` as plain, untruncated output.
+- **Released**: tagged and released `v0.8.2`.
+
 ## 2026-12-16: `passman upgrade` progress UI
 
 - **Why**: `upgrade` mixed `•` status lines with git clone/build output; the user wanted smooth step output with an animated spinner that completes.

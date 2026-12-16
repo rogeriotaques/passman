@@ -488,6 +488,44 @@ func TestList_AllFlag(t *testing.T) {
 	}
 }
 
+func TestList_AllFlag_BypassesSelector(t *testing.T) {
+	for _, flag := range []string{"--all", "-a"} {
+		t.Run(flag, func(t *testing.T) {
+			out, _, _ := setupTestApp(t, "masterpass\nmasterpass\n")
+			_ = runCmd("vault", "init")
+
+			for i := 0; i < 25; i++ {
+				setInput("masterpass\nvalue\n")
+				_ = runCmd("secret", "add", fmt.Sprintf("entry-%03d", i))
+			}
+
+			// An *os.File stdin with Interactive set would reach the selector.
+			in := filepath.Join(t.TempDir(), "stdin")
+			if err := os.WriteFile(in, []byte("masterpass\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			f, err := os.Open(in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			app.In = f
+			resetInputReader()
+			app.Interactive = true
+
+			out.Reset()
+			resetFlags()
+			if err := runCmd("secret", "list", flag); err != nil {
+				t.Fatalf("list %s: %v", flag, err)
+			}
+			lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+			if len(lines) != 25 {
+				t.Fatalf("expected 25 lines, got %d: %q", len(lines), out.String())
+			}
+		})
+	}
+}
+
 func TestList_Interactive_SingleResult_NoAutoCopy(t *testing.T) {
 	_, _, mock := setupTestApp(t, "masterpass\nmasterpass\n")
 	_ = runCmd("vault", "init")
