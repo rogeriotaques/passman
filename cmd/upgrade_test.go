@@ -2,55 +2,122 @@ package cmd
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/rogerio/passman/internal/release"
 )
 
-func TestFetchLatestVersion(t *testing.T) {
-	repo := createTestRepo(t, "0.2.0")
-	got, err := fetchLatestVersion("file://" + repo)
+// fakeRelease serves a GitHub "latest release" response and its assets.
+type fakeRelease struct {
+	tag       string
+	assets    map[string][]byte
+	downloads atomic.Int32
+}
+
+func (f *fakeRelease) serve(t *testing.T) {
+	t.Helper()
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/latest" {
+			rel := releaseInfo{TagName: f.tag}
+			for name := range f.assets {
+				rel.Assets = append(rel.Assets, releaseAsset{Name: name, URL: srv.URL + "/download/" + name})
+			}
+			json.NewEncoder(w).Encode(rel)
+			return
+		}
+		data, ok := f.assets[strings.TrimPrefix(r.URL.Path, "/download/")]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		f.downloads.Add(1)
+		w.Write(data)
+	}))
+	t.Cleanup(srv.Close)
+
+	oldURL, oldKey := releaseAPIURL, releasePublicKey
+	releaseAPIURL = srv.URL + "/latest"
+	t.Cleanup(func() { releaseAPIURL, releasePublicKey = oldURL, oldKey })
+}
+
+// newSignedRelease builds a release for ver with a binary for this platform,
+// signed checksums, and installs the matching test public key.
+func newSignedRelease(t *testing.T, ver string, binary []byte) *fakeRelease {
+	t.Helper()
+	pub, seed, err := release.GenerateKey()
 	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatal(err)
 	}
-	if got != "0.2.0" {
-		t.Errorf("expected 0.2.0, got %q", got)
+	name := release.AssetName(ver, runtime.GOOS, runtime.GOARCH)
+	sum := sha256.Sum256(binary)
+	sums := []byte(hex.EncodeToString(sum[:]) + "  " + name + "\n")
+	sig, err := release.Sign(seed, sums)
+	if err != nil {
+		t.Fatal(err)
 	}
+	f := &fakeRelease{tag: "v" + ver, assets: map[string][]byte{
+		name:                  binary,
+		release.ChecksumsFile: sums,
+		release.SignatureFile: []byte(sig + "\n"),
+	}}
+	f.serve(t)
+	releasePublicKey = pub
+	return f
 }
 
-func TestFetchLatestVersion_MissingFile(t *testing.T) {
-	repo := createTestRepo(t, "")
-	_, err := fetchLatestVersion("file://" + repo)
-	if err == nil {
-		t.Fatal("expected error when the repository has no VERSION file")
-	}
+func setUpgradeVersion(t *testing.T, v string) {
+	t.Helper()
+	old := version
+	version = v
+	t.Cleanup(func() { version = old })
 }
 
-func TestFetchLatestVersion_Invalid(t *testing.T) {
-	repo := createTestRepo(t, "not-semver")
-	_, err := fetchLatestVersion("file://" + repo)
-	if err == nil {
-		t.Fatal("expected error for a VERSION file that is not semver")
+func fakeInstalledBinary(t *testing.T) string {
+	t.Helper()
+	dest := filepath.Join(t.TempDir(), "passman")
+	if err := os.WriteFile(dest, []byte("old binary"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	old := upgradeDestPath
+	upgradeDestPath = dest
+	t.Cleanup(func() { upgradeDestPath = old })
+	return dest
+}
+
+func assertUnchanged(t *testing.T, dest string) {
+	t.Helper()
+	data, err := os.ReadFile(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "old binary" {
+		t.Errorf("expected binary to stay unchanged, got %q", data)
+	}
+	entries, _ := os.ReadDir(filepath.Dir(dest))
+	if len(entries) != 1 {
+		t.Errorf("expected no leftover temp files, got %d entries", len(entries))
 	}
 }
 
 func TestUpgrade_AlreadyUpToDate(t *testing.T) {
-	repo := createTestRepo(t, "0.2.0")
-
-	oldRepo := repoURL
-	repoURL = "file://" + repo
-	defer func() { repoURL = oldRepo }()
-
-	oldVersion := version
-	version = "0.2.0"
-	defer func() { version = oldVersion }()
+	f := newSignedRelease(t, "0.2.0", []byte("new binary"))
+	setUpgradeVersion(t, "0.2.0")
+	dest := fakeInstalledBinary(t)
 
 	out, errOut, _ := setupTestApp(t, "")
-	err := runUpgrade(nil, nil)
-	if err != nil {
+	if err := runUpgrade(nil, nil); err != nil {
 		t.Fatalf("unexpected error: %v\nstderr: %s", err, errOut.String())
 	}
 	output := out.String()
@@ -63,104 +130,251 @@ func TestUpgrade_AlreadyUpToDate(t *testing.T) {
 	if strings.Contains(output, "\033[") || strings.Contains(output, "⠋") {
 		t.Errorf("expected no spinner or ANSI codes without a terminal, got: %q", output)
 	}
-	if strings.Contains(output, "Current version") {
-		t.Errorf("expected no standalone current version line, got: %s", output)
-	}
 	if !strings.HasPrefix(output, "\n✓") {
 		t.Errorf("expected a blank line before the first step, got: %q", output)
 	}
 	if !strings.HasSuffix(output, "\n\n") {
 		t.Errorf("expected a blank line after the last line, got: %q", output)
 	}
+	if n := f.downloads.Load(); n != 0 {
+		t.Errorf("expected no asset downloads, got %d", n)
+	}
+	assertUnchanged(t, dest)
 }
 
-func TestUpgrade_MissingGit(t *testing.T) {
-	oldPath := os.Getenv("PATH")
-	os.Setenv("PATH", "/nonexistent")
-	defer os.Setenv("PATH", oldPath)
+func TestUpgrade_NeverDowngrades(t *testing.T) {
+	for _, installed := range []string{"0.10.0", "1.0.0", "0.2.1"} {
+		t.Run(installed, func(t *testing.T) {
+			f := newSignedRelease(t, "0.2.0", []byte("older binary"))
+			setUpgradeVersion(t, installed)
+			dest := fakeInstalledBinary(t)
 
-	out, _, _ := setupTestApp(t, "")
-	err := runUpgrade(nil, nil)
-	if err == nil {
-		t.Fatal("expected error when git is missing")
-	}
-	if !strings.Contains(err.Error(), "git is required") {
-		t.Errorf("expected 'git is required' error, got: %v", err)
-	}
-	if out.Len() != 0 {
-		t.Errorf("expected no output before prerequisite check, got: %s", out.String())
-	}
-}
-
-func TestUpgrade_MissingGo(t *testing.T) {
-	gitPath, err := exec.LookPath("git")
-	if err != nil {
-		t.Skip("git not found")
-	}
-	gitDir := filepath.Dir(gitPath)
-
-	oldPath := os.Getenv("PATH")
-	os.Setenv("PATH", gitDir)
-	defer os.Setenv("PATH", oldPath)
-
-	err = runUpgrade(nil, nil)
-	if err == nil {
-		t.Fatal("expected error when go is missing")
-	}
-	if !strings.Contains(err.Error(), "go is required") {
-		t.Errorf("expected 'go is required' error, got: %v", err)
+			out, _, _ := setupTestApp(t, "")
+			if err := runUpgrade(nil, nil); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			want := "Passman " + installed + " is newer than the latest release (0.2.0)."
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("expected %q, got: %s", want, out.String())
+			}
+			if n := f.downloads.Load(); n != 0 {
+				t.Errorf("expected no asset downloads, got %d", n)
+			}
+			assertUnchanged(t, dest)
+		})
 	}
 }
 
 func TestUpgrade_Success(t *testing.T) {
-	repo := createTestRepo(t, "0.2.0")
-
-	oldRepo := repoURL
-	repoURL = "file://" + repo
-	defer func() { repoURL = oldRepo }()
-
-	oldVersion := version
-	version = "0.1.0"
-	defer func() { version = oldVersion }()
-
-	// Create a fake destination binary
-	dest := filepath.Join(t.TempDir(), "passman")
-	if err := os.WriteFile(dest, []byte("old binary"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	oldUpgradeDest := upgradeDestPath
-	upgradeDestPath = dest
-	defer func() { upgradeDestPath = oldUpgradeDest }()
+	newSignedRelease(t, "0.10.0", []byte("new binary"))
+	setUpgradeVersion(t, "0.9.0")
+	dest := fakeInstalledBinary(t)
 
 	out, errOut, _ := setupTestApp(t, "")
-	err := runUpgrade(nil, nil)
-	if err != nil {
+	if err := runUpgrade(nil, nil); err != nil {
 		t.Fatalf("unexpected error: %v\nstderr: %s", err, errOut.String())
 	}
-
 	output := out.String()
-	if !strings.Contains(output, "Checking for new versions...") {
-		t.Errorf("expected checking message in output, got: %s", output)
-	}
-
-	// The new version comes from the cloned repository's VERSION file
-	if !strings.Contains(output, "Updating from 0.1.0 to 0.2.0") {
-		t.Errorf("expected 'Updating from 0.1.0 to 0.2.0' message, got: %s", output)
+	if !strings.Contains(output, "Updating from 0.9.0 to 0.10.0") {
+		t.Errorf("expected 'Updating from 0.9.0 to 0.10.0' message, got: %s", output)
 	}
 	if !strings.Contains(output, "Done.") {
 		t.Errorf("expected 'Done.' message, got: %s", output)
 	}
-	if strings.Contains(output, "\033[") || strings.Contains(output, "⠋") {
-		t.Errorf("expected no spinner or ANSI codes without a terminal, got: %q", output)
-	}
 
-	// Verify the binary was replaced
 	data, err := os.ReadFile(dest)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(data) == "old binary" {
-		t.Error("expected binary to be replaced")
+	if string(data) != "new binary" {
+		t.Errorf("expected binary to be replaced, got %q", data)
+	}
+	info, _ := os.Stat(dest)
+	if info.Mode().Perm() != 0755 {
+		t.Errorf("expected mode 0755, got %v", info.Mode().Perm())
+	}
+	entries, _ := os.ReadDir(filepath.Dir(dest))
+	if len(entries) != 1 {
+		t.Errorf("expected no leftover temp files, got %d entries", len(entries))
+	}
+}
+
+func TestUpgrade_RejectsChecksumMismatch(t *testing.T) {
+	f := newSignedRelease(t, "0.2.0", []byte("new binary"))
+	f.assets[release.AssetName("0.2.0", runtime.GOOS, runtime.GOARCH)] = []byte("tampered binary")
+	setUpgradeVersion(t, "0.1.0")
+	dest := fakeInstalledBinary(t)
+
+	out, _, _ := setupTestApp(t, "")
+	err := runUpgrade(nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+		t.Fatalf("expected checksum mismatch error, got: %v", err)
+	}
+	if !strings.Contains(out.String(), "✗ Updating from 0.1.0 to 0.2.0") {
+		t.Errorf("expected failed update step, got: %s", out.String())
+	}
+	assertUnchanged(t, dest)
+}
+
+func TestUpgrade_RejectsTamperedChecksums(t *testing.T) {
+	f := newSignedRelease(t, "0.2.0", []byte("new binary"))
+	name := release.AssetName("0.2.0", runtime.GOOS, runtime.GOARCH)
+	evil := sha256.Sum256([]byte("evil binary"))
+	f.assets[name] = []byte("evil binary")
+	f.assets[release.ChecksumsFile] = []byte(hex.EncodeToString(evil[:]) + "  " + name + "\n")
+	setUpgradeVersion(t, "0.1.0")
+	dest := fakeInstalledBinary(t)
+
+	setupTestApp(t, "")
+	err := runUpgrade(nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "signature verification") {
+		t.Fatalf("expected signature verification error, got: %v", err)
+	}
+	assertUnchanged(t, dest)
+}
+
+func TestUpgrade_RejectsSignatureFromOtherKey(t *testing.T) {
+	newSignedRelease(t, "0.2.0", []byte("new binary"))
+	otherPub, _, _ := release.GenerateKey()
+	releasePublicKey = otherPub
+	setUpgradeVersion(t, "0.1.0")
+	dest := fakeInstalledBinary(t)
+
+	setupTestApp(t, "")
+	err := runUpgrade(nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "signature verification") {
+		t.Fatalf("expected signature verification error, got: %v", err)
+	}
+	assertUnchanged(t, dest)
+}
+
+func TestUpgrade_RejectsReplayedOlderRelease(t *testing.T) {
+	// A genuine, signed 0.2.0 release relabelled as v0.3.0: the signed
+	// checksums only cover 0.2.0 asset names.
+	f := newSignedRelease(t, "0.2.0", []byte("old release binary"))
+	f.tag = "v0.3.0"
+	old := release.AssetName("0.2.0", runtime.GOOS, runtime.GOARCH)
+	f.assets[release.AssetName("0.3.0", runtime.GOOS, runtime.GOARCH)] = f.assets[old]
+	setUpgradeVersion(t, "0.1.0")
+	dest := fakeInstalledBinary(t)
+
+	setupTestApp(t, "")
+	err := runUpgrade(nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "do not list") {
+		t.Fatalf("expected unlisted asset error, got: %v", err)
+	}
+	assertUnchanged(t, dest)
+}
+
+func TestUpgrade_AssetsNotUploadedYet(t *testing.T) {
+	f := &fakeRelease{tag: "v0.2.0", assets: map[string][]byte{}}
+	f.serve(t)
+	setUpgradeVersion(t, "0.1.0")
+	dest := fakeInstalledBinary(t)
+
+	setupTestApp(t, "")
+	err := runUpgrade(nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "try again") {
+		t.Fatalf("expected 'try again' error, got: %v", err)
+	}
+	assertUnchanged(t, dest)
+}
+
+func TestUpgrade_NoBuildForPlatform(t *testing.T) {
+	f := newSignedRelease(t, "0.2.0", []byte("new binary"))
+	delete(f.assets, release.AssetName("0.2.0", runtime.GOOS, runtime.GOARCH))
+	setUpgradeVersion(t, "0.1.0")
+	dest := fakeInstalledBinary(t)
+
+	setupTestApp(t, "")
+	err := runUpgrade(nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "no build for "+runtime.GOOS+"/"+runtime.GOARCH) {
+		t.Fatalf("expected missing platform error, got: %v", err)
+	}
+	assertUnchanged(t, dest)
+}
+
+func TestUpgrade_InvalidReleaseTag(t *testing.T) {
+	f := &fakeRelease{tag: "latest-build", assets: map[string][]byte{}}
+	f.serve(t)
+	setUpgradeVersion(t, "0.1.0")
+
+	out, _, _ := setupTestApp(t, "")
+	err := runUpgrade(nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "latest-build") {
+		t.Fatalf("expected invalid tag error, got: %v", err)
+	}
+	if !strings.Contains(out.String(), "✗ Checking for new versions...") {
+		t.Errorf("expected failed check step, got: %s", out.String())
+	}
+}
+
+func TestUpgrade_APIError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "rate limited", http.StatusForbidden)
+	}))
+	defer srv.Close()
+	old := releaseAPIURL
+	releaseAPIURL = srv.URL
+	defer func() { releaseAPIURL = old }()
+	setUpgradeVersion(t, "0.1.0")
+
+	setupTestApp(t, "")
+	err := runUpgrade(nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected HTTP 403 error, got: %v", err)
+	}
+}
+
+func TestUpgrade_DevBuildRefuses(t *testing.T) {
+	setUpgradeVersion(t, "dev")
+
+	out, _, _ := setupTestApp(t, "")
+	err := runUpgrade(nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "not a release version") {
+		t.Fatalf("expected dev build error, got: %v", err)
+	}
+	if out.Len() != 0 {
+		t.Errorf("expected no output, got: %s", out.String())
+	}
+}
+
+func TestDownload_RejectsOversizedResponse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write(bytes.Repeat([]byte("x"), 11))
+	}))
+	defer srv.Close()
+	if _, err := download(srv.URL, 10, ""); err == nil {
+		t.Fatal("expected oversized response to fail")
+	}
+	if data, err := download(srv.URL, 11, ""); err != nil || len(data) != 11 {
+		t.Fatalf("expected 11 bytes, got %d (%v)", len(data), err)
+	}
+}
+
+func TestCompareVersions(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want int
+	}{
+		{"1.0.0", "1.0.0", 0},
+		{"1.0.0+build.1", "1.0.0+build.2", 0},
+		{"0.10.0", "0.9.0", 1},
+		{"0.9.0", "0.10.0", -1},
+		{"2.0.0", "1.99.99", 1},
+		{"1.0.1", "1.0.0", 1},
+		{"1.0.0", "1.0.0-rc.1", 1},
+		{"1.0.0-alpha", "1.0.0-alpha.1", -1},
+		{"1.0.0-alpha.1", "1.0.0-alpha.beta", -1},
+		{"1.0.0-alpha.beta", "1.0.0-beta", -1},
+		{"1.0.0-beta.2", "1.0.0-beta.11", -1},
+		{"1.0.0-rc.1", "1.0.0-beta.11", 1},
+		{"99999999999999999999.0.0", "1.0.0", 1},
+	}
+	for _, c := range cases {
+		if got := compareVersions(c.a, c.b); got != c.want {
+			t.Errorf("compareVersions(%q, %q) = %d, want %d", c.a, c.b, got, c.want)
+		}
 	}
 }
 
@@ -217,46 +431,4 @@ func TestProgress_FailClearsSpinnerLine(t *testing.T) {
 	if !strings.Contains(output, "✗ Working...\n") {
 		t.Errorf("expected failed step, got: %q", output)
 	}
-}
-
-func createTestRepo(t *testing.T, version string) string {
-	t.Helper()
-	dir := t.TempDir()
-	repo := filepath.Join(dir, "repo")
-	if err := os.MkdirAll(repo, 0755); err != nil {
-		t.Fatal(err)
-	}
-	run := func(name string, args ...string) {
-		t.Helper()
-		cmd := exec.Command(name, args...)
-		cmd.Dir = repo
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("%s %v failed: %v\n%s", name, args, err, out)
-		}
-	}
-	run("git", "init")
-	run("git", "config", "user.email", "test@test.com")
-	run("git", "config", "user.name", "Test")
-
-	// Ensure branch is named master so clone --branch master works
-	currentBranch, err := exec.Command("git", "-C", repo, "branch", "--show-current").Output()
-	if err == nil && strings.TrimSpace(string(currentBranch)) != "master" {
-		run("git", "branch", "-m", "master")
-	}
-
-	// Create a simple Go module so `go build` works
-	if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module test\n\ngo 1.25\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(repo, "main.go"), []byte("package main\nfunc main(){}\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if version != "" {
-		if err := os.WriteFile(filepath.Join(repo, "VERSION"), []byte(version+"\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	run("git", "add", ".")
-	run("git", "commit", "-m", "init")
-	return repo
 }

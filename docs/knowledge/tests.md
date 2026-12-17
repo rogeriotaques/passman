@@ -55,7 +55,8 @@ the ~300ms real Argon2id cost on each encrypt/decrypt operation.
 | `internal/prompt` | prompt_test.go (fake osascript) |
 | `internal/sshagent` | keyring_test.go (keyring + agent protocol over a real socket) |
 | `internal/selector` | selector_test.go |
-| `cmd` | cmd_test.go (integration), ssh_test.go (ssh commands) |
+| `internal/release` | release_test.go (sign/verify, tampering, checksum parsing, committed public key is valid) |
+| `cmd` | cmd_test.go (integration), ssh_test.go (ssh commands), upgrade_test.go (fake GitHub release server via `httptest`: `newSignedRelease`, `fakeInstalledBinary`) |
 
 ## Key Testing Patterns
 

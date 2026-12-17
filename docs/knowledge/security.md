@@ -63,6 +63,32 @@
 - `ssh add` reads at most 64 KiB and zeroes the file bytes and passphrase
 - `ssh askpass` never replays a vault passphrase for a "Bad passphrase" retry
 
+## Self-Upgrade
+
+- `passman upgrade` installs only prebuilt binaries from GitHub releases; it
+  never builds from source or from `master`
+- Trust anchor: an Ed25519 public key compiled into the binary
+  (`internal/release.PublicKey`). CI signs `checksums.txt` with the matching
+  seed (repository secret `RELEASE_SIGNING_KEY`); the workflow verifies the
+  signature against the committed key before uploading. The seed is backed up
+  outside the repository and never printed
+- `upgrade` verifies the signature, then the SHA-256 of the downloaded binary
+  against the signed list, before anything touches the installed binary. A
+  compromised release page or download host cannot ship a binary without the
+  signing key
+- Asset names include the version (`passman_<version>_<os>_<arch>`), so a
+  replayed older signed release cannot be presented as a newer tag
+- Only newer versions (semver precedence) are installed — no downgrades to
+  older, possibly vulnerable releases
+- Download sizes are capped (release JSON 1 MiB, checksums 64 KiB,
+  signature 1 KiB, binary 200 MiB); the binary is written to a temp file in
+  the destination directory and renamed atomically, so a failed or rejected
+  upgrade leaves the old binary intact
+- Workflow actions are pinned to commit SHAs and checkout does not persist
+  credentials
+- Key rotation: the next release must still be signed with the old key, since
+  installed binaries only trust the key they were built with
+
 ## Memory Safety
 
 - `vault.ZeroBytes()` zeros password, key, and plaintext byte slices after use

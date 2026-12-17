@@ -26,8 +26,9 @@
 
 - Semver, single source of truth: `VERSION` file at the repository root
 - `main.go` embeds the file (`//go:embed`) and calls `cmd.SetVersion`; the default `dev` is only a fallback
-- Bump `VERSION` before building a release — `passman upgrade` reads it from the cloned repo to detect updates
-- The value is validated as strict semver (`MAJOR.MINOR.PATCH`, optional pre-release/build) at startup, on `upgrade`, and by `TestRepoVersionFile_IsSemver`. An invalid or empty `VERSION` stops the binary with an error.
+- Bump `VERSION` before a release. Publishing the GitHub release `v<VERSION>` runs `.github/workflows/release.yml`, which builds `passman_<version>_<os>_<arch>` (darwin/linux × amd64/arm64, `CGO_ENABLED=0`), `checksums.txt` and its Ed25519 signature `checksums.txt.sig`, and uploads them
+- `passman upgrade` reads the latest release from the GitHub API and compares versions with `compareVersions` (semver precedence, `cmd/version.go`); it only ever installs a newer version
+- The value is validated as strict semver (`MAJOR.MINOR.PATCH`, optional pre-release/build) at startup, by the release workflow (tag must equal `v<VERSION>`), and by `TestRepoVersionFile_IsSemver`. An invalid or empty `VERSION` stops the binary with an error.
 
 ## Architecture
 
@@ -41,10 +42,12 @@ internal/
   generate/          → Password generation
   importer/          → .env and CSV parsers
   prompt/            → Graphical dialogs (osascript on macOS, ssh-askpass elsewhere)
+  release/           → Release signing key, checksum signing/verification, asset names
   selector/          → Interactive terminal selector (ANSI + raw mode)
   sshagent/          → Vault-backed SSH agent keyring (agent.ExtendedAgent)
   sync/              → Git operations and config
   vault/             → Vault/Entry types, CRUD, encrypted file I/O
+tools/release/       → `keygen` / `sign` / `verify` helper used by the release workflow
 ```
 
 ## Storage

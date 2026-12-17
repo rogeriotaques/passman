@@ -1,5 +1,15 @@
 # Work Log
 
+## 2026-12-17: `passman upgrade` from signed GitHub releases (0.9.0)
+
+- **Why**: `upgrade` cloned `master` twice and built it with no integrity check (anything pushed to `master` was installed). It also used `!=` instead of semver precedence, so a lower `VERSION` on `master` downgraded. It also required `git` and `go`.
+- **Change** (`cmd/upgrade.go`): reads `releases/latest` from the GitHub API and compares the tag with `compareVersions` (`cmd/version.go`, full semver precedence, digit strings compared without parsing). Equal → `Passman is up to date.`; installed newer → `Passman X is newer than the latest release (Y).` with no downloads. To upgrade it downloads `checksums.txt` + `checksums.txt.sig`, verifies the Ed25519 signature with `release.PublicKey`, then streams `passman_<ver>_<os>_<arch>` into a temp file next to the destination while hashing it. The binary is installed (chmod 0755 + atomic rename, symlinks resolved) only if the SHA-256 matches. Size caps on every download. `dev` builds refuse. If the assets aren't uploaded yet it reports "may still be building, try again". The `git`/`go` prerequisites, cross-device copy and source build are gone.
+- **New**: `internal/release` (`PublicKey`, `AssetName`, `GenerateKey`, `Sign`, `Verify`, `ParseChecksums`), `tools/release` (`keygen <seed-file>` / `sign` / `verify`), `.github/workflows/release.yml` (on `release: published`: tag == `v$VERSION`, `go test`, 4 static builds, `sha256sum`, sign + verify against the committed key, `gh release upload --clobber`; actions pinned by SHA).
+- **Key**: generated 2026-12-17. Public `Y8IuHtT7tB6eHzyWbB3Mftw+I5Edvn/R/MXeX8l671c=`. Seed set as repo secret `RELEASE_SIGNING_KEY` and kept at `~/.passman/release-key/release-signing-key` (0600) for the user to move into the vault. It was never printed.
+- **Version in asset names**: this binds the signed checksums to one release, so an older signed release relabelled as a newer tag fails (`TestUpgrade_RejectsReplayedOlderRelease`).
+- **Tests** (`cmd/upgrade_test.go`, `internal/release/release_test.go`): `httptest` fake release server: up to date, never downgrades, success, checksum mismatch, tampered checksums, other key, replay, assets missing, no platform build, bad tag, API error, dev build, size cap, `TestCompareVersions`. The test suite also passes on Linux (`golang:1.25` container, no global git identity).
+- **Transition**: v0.8.x binaries still use the old clone-and-build upgrade, so they reach 0.9.0 that way once. From 0.9.0 on, upgrades use the signed binaries.
+
 ## 2026-12-16: `secret list --all` bypasses the selector (0.8.2)
 
 - **Bug**: in a terminal, `passman secret list --all` / `-a` still opened the interactive selector (15-row window), so the full list was never printed. `--all` only affected the plain (piped) output path.

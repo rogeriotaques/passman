@@ -68,7 +68,7 @@ passman lock
 # Permanently delete a vault (or all vaults)
 passman vault destroy [--vault vault-name]
 
-# Upgrade passman to the latest version from the master branch
+# Upgrade passman to the latest GitHub release (signed, never downgrades)
 passman upgrade
 ```
 
@@ -76,11 +76,13 @@ Vaults are stored as `~/.passman/vaults/<name>/vault.enc`.
 
 ## Install
 
+Download the binary for your platform from the [latest release](https://github.com/rogeriotaques/passman/releases/latest) (`passman_<version>_<os>_<arch>`), or build from source:
+
 ```bash
 go build -o passman .
 ```
 
-The version comes from the `VERSION` file at the repository root and is embedded at build time. Bump that file before building a release.
+The version comes from the `VERSION` file at the repository root and is embedded at build time. To ship a release, bump that file and publish a GitHub release for the matching `v<VERSION>` tag; CI builds, signs and uploads the binaries (see `docs/DOCS.md`, "Releasing").
 
 Move the binary somewhere in your `$PATH`:
 
@@ -103,7 +105,7 @@ mv passman /usr/local/bin/
 - Session caching via background agent
 - SSH agent — keys live in the vault, ssh gets signatures only, each approved by a dialog
 - SSH_ASKPASS helper — answers key passphrase prompts from the vault
-- Self-upgrading from source via `passman upgrade`
+- Self-upgrading from signed GitHub releases via `passman upgrade`
 - Single binary, no external dependencies at runtime
 
 ## Security

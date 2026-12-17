@@ -457,19 +457,32 @@ passman lock
 
 ### upgrade
 
-Upgrade passman to the latest version by cloning the repository, compiling, and replacing the current binary.
+Upgrade passman to the latest GitHub release. It downloads the prebuilt binary for this platform, checks it against signed checksums, and replaces the current binary.
 
 ```bash
 passman upgrade
 ```
 
-Requires `git` and `go` to be installed and available in your PATH.
+Needs no `git` or `go`, only network access to GitHub.
 
-Output shows one step at a time with a spinner that turns into `✓` when the step completes: checking for new versions, updating (from the current version to the latest), then `Done.` — or `Passman is up to date.` when there is nothing to install. Without a terminal (piped output) it prints plain completed lines; set `NO_COLOR` to keep the spinner without colors. Git and Go output is shown only when a step fails.
+1. Reads the latest release from the GitHub API (`/repos/rogeriotaques/passman/releases/latest`; drafts and pre-releases are skipped).
+2. Compares the tag with the installed version using semver precedence. It only installs a **newer** version. If the installed version is equal it prints `Passman is up to date.`; if it is newer (for example a local build ahead of the last release) it prints `Passman <installed> is newer than the latest release (<latest>).` and changes nothing.
+3. Downloads `checksums.txt` and `checksums.txt.sig` and verifies the Ed25519 signature with the public key built into passman. A bad or missing signature stops the upgrade.
+4. Downloads `passman_<version>_<os>_<arch>` into a temp file next to the current binary, checks its SHA-256 against the signed checksums, then atomically renames it over the current binary (symlinks are followed, so the link target is replaced). On any failure the current binary is left untouched.
 
-The version is read from the `VERSION` file (semver) on the `master` branch. To ship a new version, update `VERSION` before committing: the value is embedded in the binary at build time, and `upgrade` uses it to detect whether an update is available.
+The version is part of every asset name, so the signed checksums of an older release cannot be passed off as a newer one. Builds that are not a release version (`dev`) refuse to upgrade. Supported platforms: darwin and linux, amd64 and arm64.
 
-The value must be strict semver (`MAJOR.MINOR.PATCH`, with optional pre-release/build). An invalid or empty `VERSION` makes the binary exit with an error, and `upgrade` refuses to build a clone with a bad `VERSION`.
+Output shows one step at a time with a spinner that turns into `✓` when the step completes: checking for new versions, updating (from the current version to the latest), then `Done.`. Without a terminal (piped output) it prints plain completed lines; set `NO_COLOR` to keep the spinner without colors.
+
+#### Releasing
+
+1. Bump `VERSION` (strict semver, `MAJOR.MINOR.PATCH` with optional pre-release/build) and commit.
+2. Create the GitHub release for the matching tag: `gh release create v<VERSION> --notes "..."`.
+3. The `Release` workflow (`.github/workflows/release.yml`) checks that the tag matches `VERSION`, runs the tests, builds the four binaries, writes `checksums.txt`, signs it with the `RELEASE_SIGNING_KEY` secret, verifies the signature against the committed public key, and uploads everything to the release. Until it finishes (about 1–2 minutes), `upgrade` reports that the release is still building.
+
+The signing key is an Ed25519 seed. To rotate it, run `go run ./tools/release keygen <seed-file>`, put the printed public key in `internal/release/release.go`, update the secret (`gh secret set RELEASE_SIGNING_KEY < <seed-file>`), and ship a release signed with the **old** key first, so existing installs can still verify it.
+
+An invalid or empty `VERSION` makes the binary exit with an error.
 
 ---
 

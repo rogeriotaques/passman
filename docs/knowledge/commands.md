@@ -26,7 +26,7 @@ specific vault (default: "default").
 | `generate` | `cmd/generate.go` | Generate a random password |
 | `unlock` | `cmd/unlock.go` | Verify the master password and cache it in the agent (fails if it cannot be cached) |
 | `lock` | `cmd/lock.go` | Clear agent cached passwords |
-| `upgrade` | `cmd/upgrade.go` | Upgrade to the latest version |
+| `upgrade` | `cmd/upgrade.go` | Install the latest GitHub release (newer only, signed checksums) |
 
 The groups are defined in `cmd/secret.go`, `cmd/vault.go`, and `cmd/ssh.go`;
 the hidden `_agent` daemon stays a root command. `_agent --ssh-socket <path>

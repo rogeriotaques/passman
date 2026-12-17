@@ -1,35 +1,61 @@
 package cmd
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
+	"github.com/rogerio/passman/internal/release"
 	"github.com/spf13/cobra"
 )
 
-var repoURL = "https://github.com/rogeriotaques/passman.git"
+var releaseAPIURL = "https://api.github.com/repos/rogeriotaques/passman/releases/latest"
 
-// override in tests to avoid replacing the test binary
-var upgradeDestPath = ""
+// overridable in tests
+var (
+	releasePublicKey = release.PublicKey
+	httpClient       = &http.Client{Timeout: 5 * time.Minute}
+	upgradeDestPath  = ""
+)
+
+const (
+	maxReleaseInfoSize = 1 << 20
+	maxChecksumsSize   = 64 << 10
+	maxSignatureSize   = 1 << 10
+	maxBinarySize      = 200 << 20
+)
+
+type releaseInfo struct {
+	TagName string         `json:"tag_name"`
+	Assets  []releaseAsset `json:"assets"`
+}
+
+type releaseAsset struct {
+	Name string `json:"name"`
+	URL  string `json:"browser_download_url"`
+}
 
 var upgradeCmd = &cobra.Command{
-	Use:     "upgrade",
-	Short:   "Upgrade passman to the latest version",
-	Long:    `Clones the repository, compiles the latest version, and replaces the current binary.`,
+	Use:   "upgrade",
+	Short: "Upgrade passman to the latest version",
+	Long: `Downloads the latest GitHub release for this platform, verifies its signed
+checksum, and replaces the current binary. Never installs an older version.`,
 	Example: `  passman upgrade`,
 	RunE:    runUpgrade,
 }
 
 func runUpgrade(cmd *cobra.Command, args []string) error {
-	if _, err := exec.LookPath("git"); err != nil {
-		return fmt.Errorf("git is required but not found in PATH")
-	}
-	if _, err := exec.LookPath("go"); err != nil {
-		return fmt.Errorf("go is required but not found in PATH")
+	if err := validateVersion(version); err != nil {
+		return fmt.Errorf("this build (%s) is not a release version and cannot be upgraded", version)
 	}
 
 	interactive := app.Interactive && os.Getenv("TERM") != "dumb"
@@ -37,27 +63,27 @@ func runUpgrade(cmd *cobra.Command, args []string) error {
 	ui := newProgress(app.Out, interactive, color)
 
 	check := ui.start("Checking for new versions...")
-	latestVersion, err := fetchLatestVersion(repoURL)
+	rel, latest, err := fetchLatestRelease()
 	if err != nil {
 		check.fail()
 		ui.end()
 		return fmt.Errorf("failed to check latest version: %w", err)
 	}
-	if latestVersion == "" {
-		check.fail()
-		ui.end()
-		return fmt.Errorf("could not determine latest version")
-	}
 	check.finish()
 
-	if version == latestVersion {
+	switch compareVersions(latest, version) {
+	case 0:
 		ui.line("Passman is up to date.")
+		ui.end()
+		return nil
+	case -1:
+		ui.line(fmt.Sprintf("Passman %s is newer than the latest release (%s).", version, latest))
 		ui.end()
 		return nil
 	}
 
-	update := ui.start(fmt.Sprintf("Updating from %s to %s", version, latestVersion))
-	if err := performUpgrade(); err != nil {
+	update := ui.start(fmt.Sprintf("Updating from %s to %s", version, latest))
+	if err := installRelease(rel, latest); err != nil {
 		update.fail()
 		ui.end()
 		return err
@@ -69,112 +95,135 @@ func runUpgrade(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-func performUpgrade() error {
-	tempDir, err := os.MkdirTemp("", "passman-upgrade-*")
+func fetchLatestRelease() (*releaseInfo, string, error) {
+	data, err := download(releaseAPIURL, maxReleaseInfoSize, "application/vnd.github+json")
 	if err != nil {
-		return fmt.Errorf("failed to create temp directory: %w", err)
+		return nil, "", err
 	}
-	defer os.RemoveAll(tempDir)
+	var rel releaseInfo
+	if err := json.Unmarshal(data, &rel); err != nil {
+		return nil, "", fmt.Errorf("invalid release data: %w", err)
+	}
+	latest := strings.TrimPrefix(rel.TagName, "v")
+	if err := validateVersion(latest); err != nil {
+		return nil, "", fmt.Errorf("latest release tag %q: %w", rel.TagName, err)
+	}
+	return &rel, latest, nil
+}
 
-	cloneDir := filepath.Join(tempDir, "passman")
-
-	c := exec.Command("git", "clone", "--depth", "1", "--branch", "master", repoURL, cloneDir)
-	out, err := c.CombinedOutput()
-	if err != nil {
-		return commandError("failed to clone repository", err, out)
+// installRelease downloads the binary for this platform, checks it against the
+// signed checksums, and atomically replaces the current executable.
+func installRelease(rel *releaseInfo, ver string) error {
+	urls := map[string]string{}
+	for _, a := range rel.Assets {
+		urls[a.Name] = a.URL
+	}
+	name := release.AssetName(ver, runtime.GOOS, runtime.GOARCH)
+	for _, n := range []string{release.ChecksumsFile, release.SignatureFile} {
+		if urls[n] == "" {
+			return fmt.Errorf("release %s has no %s yet; it may still be building, try again in a few minutes", rel.TagName, n)
+		}
+	}
+	if urls[name] == "" {
+		return fmt.Errorf("release %s has no build for %s/%s", rel.TagName, runtime.GOOS, runtime.GOARCH)
 	}
 
-	newBinary := filepath.Join(tempDir, "passman-new")
-	build := exec.Command("go", "build", "-o", newBinary, ".")
-	build.Dir = cloneDir
-	build.Env = append(os.Environ(), "GOOS="+runtime.GOOS, "GOARCH="+runtime.GOARCH)
-	out, err = build.CombinedOutput()
+	sums, err := download(urls[release.ChecksumsFile], maxChecksumsSize, "")
 	if err != nil {
-		return commandError("failed to build new version", err, out)
+		return fmt.Errorf("failed to download checksums: %w", err)
+	}
+	sig, err := download(urls[release.SignatureFile], maxSignatureSize, "")
+	if err != nil {
+		return fmt.Errorf("failed to download signature: %w", err)
+	}
+	if err := release.Verify(releasePublicKey, sums, sig); err != nil {
+		return fmt.Errorf("release checksums failed signature verification: %w", err)
+	}
+	parsed, err := release.ParseChecksums(sums)
+	if err != nil {
+		return fmt.Errorf("invalid checksums: %w", err)
+	}
+	want, ok := parsed[name]
+	if !ok {
+		return fmt.Errorf("signed checksums do not list %s", name)
 	}
 
 	dest := upgradeDestPath
 	if dest == "" {
-		dest, err = os.Executable()
+		if dest, err = os.Executable(); err == nil {
+			dest, err = filepath.EvalSymlinks(dest)
+		}
 		if err != nil {
 			return fmt.Errorf("failed to locate current binary: %w", err)
 		}
 	}
+	return replaceBinary(urls[name], want, dest)
+}
 
-	if err := replaceBinary(newBinary, dest); err != nil {
+// replaceBinary streams the download into a temp file next to dst (same
+// filesystem, so the final rename is atomic) and installs it only when its
+// SHA-256 matches want.
+func replaceBinary(url, want, dst string) error {
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".passman-upgrade-*")
+	if err != nil {
+		return fmt.Errorf("failed to replace current binary: %w", err)
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+
+	h := sha256.New()
+	err = downloadTo(io.MultiWriter(tmp, h), url, maxBinarySize, "")
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return fmt.Errorf("failed to download new version: %w", err)
+	}
+	if got := hex.EncodeToString(h.Sum(nil)); got != want {
+		return fmt.Errorf("checksum mismatch for downloaded binary (expected %s, got %s)", want, got)
+	}
+	if err := os.Chmod(tmpName, 0755); err != nil {
+		return fmt.Errorf("failed to replace current binary: %w", err)
+	}
+	if err := os.Rename(tmpName, dst); err != nil {
 		return fmt.Errorf("failed to replace current binary: %w", err)
 	}
 	return nil
 }
 
-func commandError(prefix string, err error, output []byte) error {
-	msg := strings.TrimSpace(string(output))
-	if msg == "" {
-		return fmt.Errorf("%s: %w", prefix, err)
+func download(url string, limit int64, accept string) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := downloadTo(&buf, url, limit, accept); err != nil {
+		return nil, err
 	}
-	return fmt.Errorf("%s: %w\n%s", prefix, err, msg)
+	return buf.Bytes(), nil
 }
 
-func fetchLatestVersion(repo string) (string, error) {
-	// Shallow clone master to temp dir to read the VERSION file
-	tmpDir, err := os.MkdirTemp("", "passman-check-*")
-	if err != nil {
-		return "", err
-	}
-	defer os.RemoveAll(tmpDir)
-
-	cloneDir := filepath.Join(tmpDir, "passman")
-	clone := exec.Command("git", "clone", "--depth", "1", "--branch", "master", repo, cloneDir)
-	out, err := clone.CombinedOutput()
-	if err != nil {
-		return "", commandError("clone repository", err, out)
-	}
-
-	data, err := os.ReadFile(filepath.Join(cloneDir, "VERSION"))
-	if err != nil {
-		return "", fmt.Errorf("read VERSION: %w", err)
-	}
-
-	latest := strings.TrimSpace(string(data))
-	if err := validateVersion(latest); err != nil {
-		return "", err
-	}
-	return latest, nil
-}
-
-func replaceBinary(src, dst string) error {
-	// Try direct rename first (works when on same filesystem)
-	if err := os.Rename(src, dst); err == nil {
-		return nil
-	}
-
-	// Cross-device fallback: copy to temp file in dst dir, then rename
-	data, err := os.ReadFile(src)
+func downloadTo(w io.Writer, url string, limit int64, accept string) error {
+	req, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
 		return err
 	}
-
-	dir := filepath.Dir(dst)
-	tmp, err := os.CreateTemp(dir, ".passman-upgrade-*")
+	req.Header.Set("User-Agent", "passman/"+version)
+	if accept != "" {
+		req.Header.Set("Accept", accept)
+	}
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return err
 	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("GET %s: %s", url, resp.Status)
+	}
+	n, err := io.Copy(w, io.LimitReader(resp.Body, limit+1))
+	if err != nil {
 		return err
 	}
-	if err := tmp.Close(); err != nil {
-		return err
+	if n > limit {
+		return fmt.Errorf("GET %s: response larger than %d bytes", url, limit)
 	}
-
-	if err := os.Chmod(tmpName, 0755); err != nil {
-		return err
-	}
-
-	return os.Rename(tmpName, dst)
+	return nil
 }
 
 func init() {
