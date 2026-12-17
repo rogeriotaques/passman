@@ -56,24 +56,26 @@
   is asked again at least that often
 - On-demand unlock loads keys only — it never caches the master password, so
   triggering the prompt cannot widen a client's access; prompts back off
-  exponentially after cancellations (10 s → 15 min) and can be disabled with
-  `ssh-unlock-prompt off`
-- While the default vault is locked the agent lists the public keys from
-  `~/.passman/ssh/*.pub` (one file per key, `0700` dir / `0600` files, public
-  halves only, outside the vault dir so git sync never sees them). Only files
-  whose comment starts with `passman:` are read, rewritten, or deleted; a
-  user's own `.pub` there is never touched. A signature with one of them opens the unlock dialog,
-  whose text names the requesting process and key; typing the password counts
-  as that peer's approval (starts its grace). Concurrent requests share one
-  dialog (`unlockMu`); a request that finds the vault unlocked by someone
-  else still goes through the normal Deny/Allow confirmation. Keys the vault
-  does not hold never trigger the dialog
-- The files only reveal which public keys exist; a tampered file can at most
+  exponentially after cancellations (10 s → 15 min) **per vault** and can be
+  disabled per vault with `ssh-unlock-prompt off`. Any vault under
+  `~/.passman/vaults/` that holds SSH keys can be unlocked this way (not only
+  the default one); the dialog always names the vault, the key, and the
+  requesting process. The vault file must exist before a dialog is shown
+- While a vault is locked the agent lists the public keys from its
+  `ssh-keys.pub` (written by the agent after each load, 0600, git-ignored;
+  public halves only). A signature with one of them opens the unlock dialog
+  for the vault holding it; typing the password counts as that peer's
+  approval (starts its grace). One dialog at a time (`unlockMu`); a request
+  that finds the vault unlocked meanwhile still goes through the normal
+  Deny/Allow confirmation. Keys no vault lists never trigger a dialog
+- The list only reveals which public keys exist; a tampered list can at most
   make ssh offer a key the agent cannot sign with (sign looks up the loaded
-  private key after the unlock), or trigger the unlock dialog for a key the
-  vault does not hold, which then refuses
-- File names come from entry names mapped to `[A-Za-z0-9._-]` with leading
-  `.`/`-` stripped, so an entry name cannot write outside `~/.passman/ssh/`
+  private key after the unlock), or open the unlock dialog of the vault it
+  sits next to
+- `ssh add` / `ssh pubkey --write` never overwrite an existing `.pub` file
+  (they only compare and warn); file names come from entry names mapped to
+  `[A-Za-z0-9._-]` with leading `.`/`-` stripped, so they stay in the target
+  directory
 - Dialog text is passed to `osascript` as an argument, never interpolated into
   the script (no AppleScript injection via key or process names)
 - `ssh add` reads at most 64 KiB and zeroes the file bytes and passphrase
@@ -143,7 +145,8 @@
 ## Git Sync
 
 - Only `vault.enc` (encrypted) and `config.json` are committed; `.gitignore`
-  excludes `*.lock` and `*.tmp`
+  excludes `*.lock`, `*.tmp` and `ssh-keys.pub` (`Sync` appends missing rules
+  to repos created by older versions)
 - Vault commits are never GPG-signed (`-c commit.gpgsign=false`), so background
   sync cannot hang on a passphrase prompt; `GIT_TERMINAL_PROMPT=0`
 - Branch is always `main`; `Sync` pushes first and only pulls (rebase) when

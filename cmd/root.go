@@ -25,9 +25,6 @@ type App struct {
 	SocketPath     string
 	SSHSocketPath  string
 	SSHUnlockVault string
-	// SSHPublicKeyDir holds one public key file per SSH key of SSHUnlockVault,
-	// for use as IdentityFile in ~/.ssh/config.
-	SSHPublicKeyDir string
 	// AskpassPath is the SSH_ASKPASS helper written by `ssh env`.
 	AskpassPath string
 	In          io.Reader
@@ -96,10 +93,8 @@ func (a *App) saveAndSync(store *vault.Store, v *vault.Vault, password []byte) e
 	if err := store.Save(v, password); err != nil {
 		return err
 	}
-	// Re-announce the vault so a running agent reloads its SSH keys; update
-	// the public key files here too, in case no agent is running.
+	// Re-announce the vault so a running agent reloads its SSH keys.
 	cacheInAgent(password)
-	a.writePublicKeys(v)
 	a.backgroundSync()
 	return nil
 }
@@ -155,7 +150,6 @@ func init() {
 				app.SocketPath = filepath.Join(baseDir, "agent.sock")
 				app.SSHSocketPath = filepath.Join(baseDir, "ssh-agent.sock")
 				app.SSHUnlockVault = vaultPathFor(baseDir, "default")
-				app.SSHPublicKeyDir = filepath.Join(baseDir, "ssh")
 				app.AskpassPath = filepath.Join(baseDir, "askpass")
 			}
 		}

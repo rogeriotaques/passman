@@ -53,9 +53,8 @@ passman generate [--length <n>] [--no-symbols]
 # Use the vault as an SSH agent: import keys, list them, wire ssh to passman
 passman ssh add <private-key-file> [--name NAME] [--vault vault-name]
 passman ssh list [--vault vault-name]
+passman ssh pubkey [key-name] [--write [--dir DIR]] [--vault vault-name]
 eval "$(passman ssh env)"
-# Point ssh at the public key files passman keeps in ~/.passman/ssh/
-#   IdentityFile ~/.passman/ssh/id_ed25519.pub     (in ~/.ssh/config)
 
 # Unlock a vault for scripts (cache the master password in the agent)
 passman unlock [--vault vault-name] && ./some-script
@@ -67,9 +66,7 @@ passman lock
 passman upgrade
 ```
 
-Vaults are stored as `~/.passman/vaults/<name>/vault.enc`. Public keys of the
-default vault's SSH keys are kept in `~/.passman/ssh/<name>.pub` (see
-[Public key files](#public-key-files)).
+Vaults are stored as `~/.passman/vaults/<name>/vault.enc`.
 
 ## Command overview
 
@@ -77,7 +74,7 @@ default vault's SSH keys are kept in `~/.passman/ssh/<name>.pub` (see
 | ----- | -------- |
 | `passman secret` | `add`, `get`, `list`, `remove`, `export`, `import` |
 | `passman vault` | `init`, `list`, `passwd`, `config`, `sync`, `destroy` |
-| `passman ssh` | `add`, `list`, `env`, `askpass` |
+| `passman ssh` | `add`, `list`, `pubkey`, `env`, `askpass` |
 | `passman` | `generate`, `unlock`, `lock`, `upgrade` |
 
 ## Commands
@@ -359,17 +356,23 @@ passman ssh add ~/.ssh/id_ed25519
 passman ssh add ~/.ssh/aws.pem --name ssh/aws-prod
 ```
 
-The command prints the key's fingerprint and public key line. For the default
-vault it also writes the key's [public key file](#public-key-files) and prints
-the line to put in `~/.ssh/config`:
+The command prints the key's fingerprint and public key line, and makes sure
+the public key file next to the key exists (`<file>.pub`, e.g.
+`~/.ssh/id_ed25519.pub`). ssh uses that file to pick the key from the agent, so
+**keep it and delete only the private key** once you have a backup:
 
 ```text
 Added ssh/id_ed25519  ed25519  SHA256:...
 Public key: ssh-ed25519 AAAA...
-Public key file: ~/.passman/ssh/id_ed25519.pub
-Use it in ~/.ssh/config so ssh picks this key:
-  IdentityFile ~/.passman/ssh/id_ed25519.pub
+Public key file: ~/.ssh/id_ed25519.pub
+The agent serves this key once the vault is unlocked. Keep ~/.ssh/id_ed25519.pub: ssh uses it to pick this key.
+After backing it up, you can delete the private key: rm ~/.ssh/id_ed25519
 ```
+
+- A missing `.pub` file is created (`0644`, comment = entry name), shown as
+  `(created)`.
+- An existing one is never rewritten. If it holds a different key, a warning
+  says so and shows the command that fixes it.
 
 Supported key types: ed25519, RSA, ECDSA (anything `ssh.MarshalPrivateKey`
 understands). Files larger than 64 KiB are rejected.
@@ -378,21 +381,36 @@ understands). Files larger than 64 KiB are rejected.
 
 ### ssh list
 
-Show the name, type, and fingerprint of every private key in the vault and,
-for the default vault, the `IdentityFile` to use for it. Unlocking the vault for
-this command also (re)loads the keys into the running agent and restores
-missing [public key files](#public-key-files).
+Show the name, type, and fingerprint of every private key in the vault.
+Unlocking the vault for this command also (re)loads the keys into the running
+agent.
 
 ```bash
 passman ssh list
 ```
 
-```text
-ssh/id_ed25519  ed25519  SHA256:...
-  IdentityFile ~/.passman/ssh/id_ed25519.pub
-ssh/wovn-west.pem  rsa  SHA256:...
-  IdentityFile ~/.passman/ssh/wovn-west.pub
+---
+
+### ssh pubkey
+
+Print the public key of every SSH key in the vault (authorized_keys format,
+comment = entry name), or of one key. The `ssh/` prefix of the name is
+optional.
+
+```bash
+passman ssh pubkey                       # all keys of the default vault
+passman ssh pubkey id_ed25519 | pbcopy   # one key, e.g. to paste into GitHub
+passman ssh pubkey --write               # restore ~/.ssh/<name>.pub files
+passman --vault work ssh pubkey --write
 ```
+
+`--write` saves each key as `~/.ssh/<file>.pub` (or in `--dir`), where `<file>`
+is the entry name without `ssh/` (other characters than letters, digits, `.`,
+`_` and `-` become `-`): `ssh/id_ed25519` → `id_ed25519.pub`,
+`ssh/aws.pem` → `aws.pem.pub`. That is the file ssh reads next to
+`IdentityFile ~/.ssh/<file>`. Use it on a new machine whose vault arrived
+through git sync, or after deleting the `.pub` files. Existing files are never
+overwritten; a file holding a different key is reported.
 
 ---
 
@@ -417,9 +435,9 @@ export SSH_ASKPASS_REQUIRE='force'
 set otherwise, which terminals on macOS never do.
 
 `ssh env` also starts the agent when it is not running (after a reboot or
-logout), so `SSH_AUTH_SOCK` always points at a live socket. While the default
-vault is locked, the agent still lists its public keys, and offers to unlock
-the vault when ssh asks for a signature (see [SSH agent](#ssh-agent)). With
+logout), so `SSH_AUTH_SOCK` always points at a live socket. While a vault is
+locked, the agent still lists its keys, and offers to unlock that vault when
+ssh asks for a signature (see [SSH agent](#ssh-agent)). With
 `force`, every ssh
 prompt (passphrases, host key confirmations, passwords) goes through
 `passman ssh askpass`, which answers on your terminal when there is one and
@@ -472,8 +490,8 @@ passman --vault work unlock && ./deploy.sh
 
 Immediately clear all cached master passwords and loaded SSH keys from the
 background agent. The next vault operation will prompt for the password again.
-ssh still sees the default vault's public keys, and the first signature asks
-to unlock it.
+ssh still sees every vault's keys, and the first signature asks to unlock the
+vault that holds the key.
 
 ```bash
 passman lock
@@ -533,25 +551,33 @@ The same background agent serves the SSH agent protocol on
   vault's private keys and serves them for `ssh-timeout` minutes (default 8
   hours); each unlock restarts that count. `passman lock` drops them
   immediately.
-- While the default vault is locked, the agent still lists its keys, read
-  from the [public key files](#public-key-files). ssh therefore never falls
-  back to reading an `IdentityFile` `.pub` as a private key (the misleading
+- Each load also writes the keys' public halves to `ssh-keys.pub` next to the
+  vault (authorized_keys format, `0600`, kept out of git sync). This list is
+  for the agent only; ssh never reads it.
+- **Every vault**: while a vault under `~/.passman/vaults/` is locked, the
+  agent still lists its keys from that list. ssh therefore never falls back
+  to reading an `IdentityFile` `.pub` as a private key (the misleading
   "UNPROTECTED PRIVATE KEY FILE" error), and `ssh-add -l` works without a
-  prompt.
-- When ssh asks for a signature with a key of the locked default vault, the
-  agent shows a password dialog naming the requesting process and the key.
-  Typing the master password unlocks the vault and counts as the approval
-  (no separate Deny/Allow dialog, and the grace period below starts). If you
-  cancel, ssh reports `agent refused operation`. The unlock loads SSH keys
-  only: the master password is not cached for other commands, so a program
-  connecting to the socket cannot widen its access by triggering the prompt.
-  Prompts are rate-limited: 10 seconds, doubling after each cancelled prompt
-  (up to 15 minutes), reset by a successful unlock; inside that window
-  signatures are refused without a dialog. `passman unlock` always works.
-  Turn the prompt off with `passman vault config ssh-unlock-prompt off` to
-  unlock only explicitly.
-- Before the public key files exist (keys added with an older version and no
-  unlock since), the agent offers the unlock when ssh lists keys instead.
+  prompt. A key that sits in several vaults is listed once.
+- When ssh asks for a signature with a key of a locked vault, the agent shows
+  a password dialog naming the vault, the key and the requesting process,
+  e.g. `The passman vault "work" is locked`. Only that vault is unlocked, and
+  ssh only asks for a signature with a key the server accepts, so connecting
+  to GitHub never asks for your work vault. Typing the master password counts
+  as the approval (no separate Deny/Allow dialog, and the grace period below
+  starts). If you cancel, ssh reports `agent refused operation`.
+- That unlock loads SSH keys only: the master password is not cached for
+  other commands, so a program connecting to the socket cannot widen its
+  access by triggering the prompt. Prompts are rate-limited per vault: 10
+  seconds, doubling after each cancelled prompt (up to 15 minutes), reset by a
+  successful unlock; inside that window signatures are refused without a
+  dialog. Only one dialog is shown at a time. `passman unlock` (with
+  `--vault`) always works. Turn the prompt off for a vault with
+  `passman --vault <name> vault config ssh-unlock-prompt off` to unlock it
+  only explicitly.
+- Before a vault's list exists (keys added with an older version and no
+  unlock since), the agent offers to unlock the default vault when ssh lists
+  keys instead.
 - Private keys never leave the agent. ssh only receives signatures, and with
   `ssh-confirm on` (the default) a signature pops a Deny/Allow dialog naming
   the requesting process and the key. One approval covers the same program
@@ -563,62 +589,37 @@ The same background agent serves the SSH agent protocol on
 - `ssh-add` cannot add, remove, or lock keys in this agent: the vault is the
   only way in or out.
 - A vault with `ssh-timeout 0` never contributes keys, and its public key
-  files are removed.
+  list is removed.
 
-### Public key files
+### Public key files for ssh
 
-ssh needs a public key file per key to choose which agent key to use for a host
-(`IdentityFile`, and required with `IdentitiesOnly yes`). Passman keeps those
-files for you, so the vault is the only place your keys live and
-`~/.ssh/*.pub` copies can be deleted.
+ssh needs a public key file per key to choose which agent key to offer to a
+host (`IdentityFile`, and required with `IdentitiesOnly yes`). Passman leaves
+those files where ssh users already keep them, in `~/.ssh`, so existing
+configs keep working:
 
-- One file per private key of the **default vault**, in `~/.passman/ssh/`
-  (`0700` directory, `0600` files, authorized_keys format). Other vaults' keys
-  are served by the agent but get no files.
-- File name: the entry name without the `ssh/` prefix and a `.pem`
-  extension, other characters than letters, digits, `.`, `_` and `-` replaced
-  by `-`, plus `.pub`: `ssh/id_ed25519` → `id_ed25519.pub`,
-  `ssh/wovn-west.pem` → `wovn-west.pub`, `ssh/aws/prod` → `aws-prod.pub`. When
-  two entries map to the same file, the first by name gets it. Renaming an
-  entry renames its file, so update `~/.ssh/config` too.
-- Written on every unlock of the vault (by the agent), by every command that
-  changes it (`ssh add`, `secret add`, `secret remove`, `secret import`), and
-  by `ssh list`; unchanged files are not rewritten. A file whose key left the
-  vault is deleted.
-- Each line ends with the comment `passman:<entry name>`. Passman only
-  rewrites or deletes files carrying that marker: a `.pub` file you put in the
-  folder yourself is left alone.
-- The files hold public keys only and live outside the vault directory, so
-  git sync never sees them.
+| `~/.ssh/config` | Works with passman |
+| --------------- | ------------------ |
+| `IdentityFile ~/.ssh/id_ed25519` | Yes: ssh reads `~/.ssh/id_ed25519.pub` next to it to find the key in the agent |
+| `IdentityFile ~/.ssh/id_ed25519.pub` | Yes |
+| no `IdentityFile`, no `IdentitiesOnly` | Yes: ssh offers every key the agent lists |
 
-Example `~/.ssh/config`:
-
-```sshconfig
-Host github.com
-  IdentityFile ~/.passman/ssh/id_ed25519.pub
-
-Host *.example-corp.com
-  IdentityFile ~/.passman/ssh/wovn-west.pub
-
-Host *
-  IdentitiesOnly yes
-```
-
-Point `IdentityFile` at the `.pub` file, not at a private key path: the private
-key never exists on disk. If the agent is unreachable (`SSH_AUTH_SOCK` unset or
-pointing elsewhere), ssh tries to read the `.pub` file as a private key and
-reports `Load key ".../id_ed25519.pub": invalid format`; run
-`eval "$(passman ssh env)"` in that shell.
-
-#### Moving existing keys to passman
+Moving a key to passman:
 
 ```bash
-passman ssh add ~/.ssh/id_ed25519        # prints the IdentityFile line
-# Update ~/.ssh/config: IdentityFile ~/.passman/ssh/id_ed25519.pub
-ssh -T git@github.com                    # check it works
-# Back up, then remove the files from ~/.ssh
-rm ~/.ssh/id_ed25519 ~/.ssh/id_ed25519.pub
+passman ssh add ~/.ssh/id_ed25519      # creates ~/.ssh/id_ed25519.pub if missing
+ssh -T git@github.com                  # check it works through the agent
+rm ~/.ssh/id_ed25519                   # after a backup; keep the .pub file
 ```
+
+On another machine (vault synced with git), restore the `.pub` files with
+`passman ssh pubkey --write` (once per vault with `--vault`).
+
+If the agent is unreachable (`SSH_AUTH_SOCK` unset or pointing elsewhere), ssh
+looks for the private key file instead: `IdentityFile ~/.ssh/id_ed25519` then
+reports `no such identity`, and `IdentityFile ~/.ssh/id_ed25519.pub` reports
+"UNPROTECTED PRIVATE KEY FILE" (or `invalid format` with `0600`). Run
+`eval "$(passman ssh env)"` in that shell.
 
 ## Security
 

@@ -30,7 +30,6 @@ func setupTestApp(t *testing.T, input string) (*bytes.Buffer, *bytes.Buffer, *cl
 	app.SocketPath = ""
 	app.SSHSocketPath = ""
 	app.SSHUnlockVault = ""
-	app.SSHPublicKeyDir = ""
 	app.AskpassPath = filepath.Join(dir, "askpass")
 	app.Out = out
 	app.ErrOut = errOut
@@ -60,6 +59,8 @@ func resetFlags() {
 	listCmd.Flags().Set("all", "false")
 	importCmd.Flags().Set("replace", "false")
 	sshAddCmd.Flags().Set("name", "")
+	sshPubkeyCmd.Flags().Set("write", "false")
+	sshPubkeyCmd.Flags().Set("dir", "")
 	rootCmd.PersistentFlags().Set("vault", "")
 	rootCmd.PersistentFlags().Lookup("vault").Changed = false
 }

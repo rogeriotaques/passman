@@ -572,89 +572,174 @@ func TestSSHEnv_AgentStartFailureIsOnlyAWarning(t *testing.T) {
 
 // --- public key files ---
 
-// usePublicKeyDir makes the test vault the on-demand vault, with its public
-// key files under a fake home so paths print with ~.
-func usePublicKeyDir(t *testing.T) string {
-	t.Helper()
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	app.SSHUnlockVault = app.VaultPath
-	app.SSHPublicKeyDir = filepath.Join(home, ".passman", "ssh")
-	return app.SSHPublicKeyDir
-}
-
-func TestSSHAdd_WritesPublicKeyFileAndShowsIdentityFile(t *testing.T) {
+func TestSSHAdd_CreatesMissingPublicKeyFile(t *testing.T) {
 	initVault(t)
-	dir := usePublicKeyDir(t)
 	keyPath, pub := ed25519KeyFile(t, "id_ed25519", "")
 	out, _, _ := setupOutput(t, "masterpass\n")
 
 	if err := runCmd("ssh", "add", keyPath); err != nil {
 		t.Fatalf("ssh add: %v", err)
 	}
-	data, err := os.ReadFile(filepath.Join(dir, "id_ed25519.pub"))
+	data, err := os.ReadFile(keyPath + ".pub")
 	if err != nil {
-		t.Fatalf("public key file not written: %v", err)
+		t.Fatalf("expected %s.pub to be created: %v", keyPath, err)
 	}
-	filePub, _, _, _, err := ssh.ParseAuthorizedKey(data)
-	if err != nil || string(filePub.Marshal()) != string(pub.Marshal()) {
-		t.Errorf("public key file does not hold the key: %s", data)
+	filePub, comment, _, _, err := ssh.ParseAuthorizedKey(data)
+	if err != nil || string(filePub.Marshal()) != string(pub.Marshal()) || comment != "ssh/id_ed25519" {
+		t.Errorf("unexpected public key file: %s", data)
 	}
-	if !strings.Contains(out.String(), "IdentityFile ~/.passman/ssh/id_ed25519.pub") {
-		t.Errorf("expected the IdentityFile line: %s", out.String())
+	if info, _ := os.Stat(keyPath + ".pub"); info.Mode().Perm() != 0644 {
+		t.Errorf("mode %v, want 0644", info.Mode().Perm())
 	}
-}
-
-func TestSSHList_ShowsIdentityFile(t *testing.T) {
-	initVault(t)
-	dir := usePublicKeyDir(t)
-	keyPath, _ := ed25519KeyFile(t, "wovn-west.pem", "")
-	setupOutput(t, "masterpass\n")
-	_ = runCmd("ssh", "add", keyPath)
-	_ = os.RemoveAll(dir)
-
-	out, _, _ := setupOutput(t, "masterpass\n")
-	if err := runCmd("ssh", "list"); err != nil {
-		t.Fatalf("ssh list: %v", err)
-	}
-	if !strings.Contains(out.String(), "ssh/wovn-west.pem") || !strings.Contains(out.String(), "  IdentityFile ~/.passman/ssh/wovn-west.pub") {
-		t.Errorf("expected the key and its IdentityFile: %s", out.String())
-	}
-	if _, err := os.Stat(filepath.Join(dir, "wovn-west.pub")); err != nil {
-		t.Errorf("ssh list must restore missing public key files: %v", err)
+	if !strings.Contains(out.String(), "(created)") || !strings.Contains(out.String(), "rm "+keyPath) {
+		t.Errorf("expected the created file and the rm hint: %s", out.String())
 	}
 }
 
-func TestSecretRemove_DeletesPublicKeyFile(t *testing.T) {
+func TestSSHAdd_KeepsExistingPublicKeyFile(t *testing.T) {
 	initVault(t)
-	dir := usePublicKeyDir(t)
-	keyPath, _ := ed25519KeyFile(t, "id_ed25519", "")
-	setupOutput(t, "masterpass\n")
-	_ = runCmd("ssh", "add", keyPath)
-
-	setupOutput(t, "masterpass\n")
-	if err := runCmd("secret", "remove", "ssh/id_ed25519"); err != nil {
-		t.Fatalf("remove: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "id_ed25519.pub")); !os.IsNotExist(err) {
-		t.Error("removing the key must delete its public key file")
-	}
-}
-
-func TestSSHAdd_OtherVaultWritesNoPublicKeyFile(t *testing.T) {
-	initVault(t)
-	dir := usePublicKeyDir(t)
-	app.SSHUnlockVault = filepath.Join(t.TempDir(), "default", "vault.enc")
-	keyPath, _ := ed25519KeyFile(t, "id_ed25519", "")
-	out, _, _ := setupOutput(t, "masterpass\n")
+	keyPath, pub := ed25519KeyFile(t, "id_ed25519", "")
+	original := []byte(strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pub))) + " me@laptop\n")
+	_ = os.WriteFile(keyPath+".pub", original, 0644)
+	out, errOut, _ := setupOutput(t, "masterpass\n")
 
 	if err := runCmd("ssh", "add", keyPath); err != nil {
 		t.Fatalf("ssh add: %v", err)
 	}
-	if _, err := os.Stat(dir); !os.IsNotExist(err) {
-		t.Error("only the default vault writes public key files")
+	if data, _ := os.ReadFile(keyPath + ".pub"); string(data) != string(original) {
+		t.Errorf("an existing .pub must not be rewritten: %s", data)
 	}
-	if strings.Contains(out.String(), "IdentityFile") {
-		t.Errorf("no IdentityFile hint for other vaults: %s", out.String())
+	if strings.Contains(out.String(), "(created)") || strings.Contains(errOut.String(), "Warning") {
+		t.Errorf("unexpected output: %s / %s", out.String(), errOut.String())
+	}
+}
+
+func TestSSHAdd_WarnsWhenPublicKeyFileHoldsAnotherKey(t *testing.T) {
+	initVault(t)
+	keyPath, _ := ed25519KeyFile(t, "id_ed25519", "")
+	_, other := ed25519KeyFile(t, "other", "")
+	wrong := ssh.MarshalAuthorizedKey(other)
+	_ = os.WriteFile(keyPath+".pub", wrong, 0644)
+	_, errOut, _ := setupOutput(t, "masterpass\n")
+
+	if err := runCmd("ssh", "add", keyPath); err != nil {
+		t.Fatalf("ssh add: %v", err)
+	}
+	if data, _ := os.ReadFile(keyPath + ".pub"); string(data) != string(wrong) {
+		t.Error("a mismatching .pub must be reported, not replaced")
+	}
+	if !strings.Contains(errOut.String(), "holds a different key") || !strings.Contains(errOut.String(), "passman ssh pubkey ssh/id_ed25519 >") {
+		t.Errorf("expected a mismatch warning with the fix: %s", errOut.String())
+	}
+}
+
+func addTwoKeys(t *testing.T) (ed, rsa ssh.PublicKey) {
+	t.Helper()
+	initVault(t)
+	edPath, edPub := ed25519KeyFile(t, "id_ed25519", "")
+	rsaPath := rsaKeyFile(t, "wovn-west.pem")
+	setupOutput(t, "masterpass\n")
+	if err := runCmd("ssh", "add", edPath); err != nil {
+		t.Fatal(err)
+	}
+	setupOutput(t, "masterpass\n")
+	if err := runCmd("ssh", "add", rsaPath); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(rsaPath + ".pub")
+	rsaPub, _, _, _, _ := ssh.ParseAuthorizedKey(data)
+	setInput("tok\n")
+	resetFlags()
+	_ = runCmd("secret", "add", "github-token")
+	return edPub, rsaPub
+}
+
+func TestSSHPubkey_PrintsAllKeys(t *testing.T) {
+	edPub, rsaPub := addTwoKeys(t)
+	out, _, _ := setupOutput(t, "masterpass\n")
+
+	if err := runCmd("ssh", "pubkey"); err != nil {
+		t.Fatalf("ssh pubkey: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 lines, got:\n%s", out.String())
+	}
+	for i, want := range []ssh.PublicKey{edPub, rsaPub} {
+		pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(lines[i]))
+		if err != nil || string(pub.Marshal()) != string(want.Marshal()) {
+			t.Errorf("line %d does not match: %s", i, lines[i])
+		}
+	}
+}
+
+func TestSSHPubkey_OneKeyWithOrWithoutPrefix(t *testing.T) {
+	edPub, _ := addTwoKeys(t)
+	for _, name := range []string{"id_ed25519", "ssh/id_ed25519"} {
+		out, _, _ := setupOutput(t, "masterpass\n")
+		if err := runCmd("ssh", "pubkey", name); err != nil {
+			t.Fatalf("ssh pubkey %s: %v", name, err)
+		}
+		pub, comment, _, _, err := ssh.ParseAuthorizedKey([]byte(out.String()))
+		if err != nil || string(pub.Marshal()) != string(edPub.Marshal()) || comment != "ssh/id_ed25519" {
+			t.Errorf("%s: unexpected output %q", name, out.String())
+		}
+	}
+
+	setupOutput(t, "masterpass\n")
+	if err := runCmd("ssh", "pubkey", "github-token"); err == nil {
+		t.Error("a non-key entry must be an error")
+	}
+}
+
+func TestSSHPubkey_WriteRestoresFilesWithoutOverwriting(t *testing.T) {
+	edPub, _ := addTwoKeys(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	sshDir := filepath.Join(home, ".ssh")
+	_ = os.MkdirAll(sshDir, 0700)
+	mine := []byte("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGq5+3U9BIZbKVO9VUAt0pCx0OXu5hBtQ6gBOrFXYxmY mine\n")
+	_ = os.WriteFile(filepath.Join(sshDir, "wovn-west.pem.pub"), mine, 0644)
+	out, errOut, _ := setupOutput(t, "masterpass\n")
+
+	if err := runCmd("ssh", "pubkey", "--write"); err != nil {
+		t.Fatalf("ssh pubkey --write: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(sshDir, "id_ed25519.pub"))
+	if err != nil {
+		t.Fatalf("id_ed25519.pub not written: %v", err)
+	}
+	if pub, _, _, _, _ := ssh.ParseAuthorizedKey(data); string(pub.Marshal()) != string(edPub.Marshal()) {
+		t.Error("id_ed25519.pub holds the wrong key")
+	}
+	if data, _ := os.ReadFile(filepath.Join(sshDir, "wovn-west.pem.pub")); string(data) != string(mine) {
+		t.Error("an existing file must never be overwritten")
+	}
+	if !strings.Contains(out.String(), "~/.ssh/id_ed25519.pub (created)") {
+		t.Errorf("expected the created file in the output: %s", out.String())
+	}
+	if !strings.Contains(errOut.String(), "~/.ssh/wovn-west.pem.pub holds a different key") {
+		t.Errorf("expected a mismatch warning: %s", errOut.String())
+	}
+	out, _, _ = setupOutput(t, "masterpass\n")
+	_ = runCmd("ssh", "pubkey", "--write", "id_ed25519")
+	if !strings.Contains(out.String(), "~/.ssh/id_ed25519.pub\n") || strings.Contains(out.String(), "created") {
+		t.Errorf("a second run must report the file as up to date: %s", out.String())
+	}
+}
+
+func TestPublicKeyFileName(t *testing.T) {
+	cases := map[string]string{
+		"ssh/id_ed25519":    "id_ed25519.pub",
+		"ssh/wovn-west.pem": "wovn-west.pem.pub",
+		"ssh/aws/prod":      "aws-prod.pub",
+		"github":            "github.pub",
+		"ssh/../evil":       "evil.pub",
+		"ssh/":              "",
+	}
+	for entry, want := range cases {
+		if got := publicKeyFileName(entry); got != want {
+			t.Errorf("publicKeyFileName(%q) = %q, want %q", entry, got, want)
+		}
 	}
 }

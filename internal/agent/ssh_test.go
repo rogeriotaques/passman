@@ -47,6 +47,21 @@ func writeTestVault(t *testing.T, password string, entries ...vault.Entry) strin
 	return path
 }
 
+// writeVaultIn creates <vaultsDir>/<name>/vault.enc, the layout the agent
+// scans for locked vaults.
+func writeVaultIn(t *testing.T, vaultsDir, name, password string, entries ...vault.Entry) string {
+	t.Helper()
+	path := filepath.Join(vaultsDir, name, "vault.enc")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	store := &vault.Store{Path: path, KDFParams: crypto.FastKDFParams()}
+	if err := store.Save(&vault.Vault{Entries: entries}, []byte(password)); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 func startSSHServer(t *testing.T, cfg SSHConfig) (*Server, *Client, string) {
 	t.Helper()
 	sock := shortSocketPath(t)
@@ -282,7 +297,7 @@ func TestServer_SSHOnDemandUnlock_BacksOffAfterCancel(t *testing.T) {
 
 	sshKeys(t, sshSock) // 1st prompt, cancelled: cooldown doubles to 20s
 	srv.mu.Lock()
-	srv.ssh.lastUnlockPrompt = time.Now().Add(-25 * time.Second)
+	srv.ssh.backoff[vaultPath].lastPrompt = time.Now().Add(-25 * time.Second)
 	srv.mu.Unlock()
 	sshKeys(t, sshSock) // 2nd prompt, cancelled: cooldown doubles to 40s
 	if prompts != 2 {
@@ -290,7 +305,7 @@ func TestServer_SSHOnDemandUnlock_BacksOffAfterCancel(t *testing.T) {
 	}
 
 	srv.mu.Lock()
-	srv.ssh.lastUnlockPrompt = time.Now().Add(-25 * time.Second)
+	srv.ssh.backoff[vaultPath].lastPrompt = time.Now().Add(-25 * time.Second)
 	srv.mu.Unlock()
 	sshKeys(t, sshSock)
 	if prompts != 2 {
@@ -372,13 +387,11 @@ func publicKeyOf(t *testing.T, pemKey string) ssh.PublicKey {
 }
 
 // lockedSSHServer starts an agent that unlocks vaultPath on demand, unlocks
-// it once so the public key files exist, then locks it again.
+// it once so the public key cache exists, then locks it again.
 func lockedSSHServer(t *testing.T, vaultPath string, cfg SSHConfig) (*Server, string) {
 	t.Helper()
 	cfg.UnlockVault = vaultPath
-	if cfg.PublicKeyDir == "" {
-		cfg.PublicKeyDir = filepath.Join(t.TempDir(), "ssh")
-	}
+	cfg.VaultsDir = filepath.Dir(filepath.Dir(vaultPath))
 	srv, client, sshSock := startSSHServer(t, cfg)
 	if err := client.Store(vaultPath, []byte("pw"), time.Minute); err != nil {
 		t.Fatal(err)
@@ -389,47 +402,31 @@ func lockedSSHServer(t *testing.T, vaultPath string, cfg SSHConfig) (*Server, st
 	return srv, sshSock
 }
 
-func TestServer_StoreWritesPublicKeyFiles(t *testing.T) {
+func TestServer_StoreWritesPublicKeyCache(t *testing.T) {
 	key := testKeyPEM(t)
 	vaultPath := writeTestVault(t, "pw", vault.Entry{Name: "ssh/id", Value: key}, vault.Entry{Name: "token", Value: "x"})
-	dir := filepath.Join(t.TempDir(), "ssh")
-	_, client, _ := startSSHServer(t, SSHConfig{UnlockVault: vaultPath, PublicKeyDir: dir})
+	_, client, _ := startSSHServer(t, SSHConfig{})
 
 	_ = client.Store(vaultPath, []byte("pw"), time.Minute)
-	keys := sshagent.ReadPublicKeys(dir)
+	keys := sshagent.ReadPublicKeys(sshagent.PublicKeysPath(vaultPath))
 	if len(keys) != 1 || keys[0].Name != "ssh/id" || !bytes.Equal(keys[0].Key.Marshal(), publicKeyOf(t, key).Marshal()) {
-		t.Fatalf("expected the vault's public key file, got %+v", keys)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "id.pub")); err != nil {
-		t.Errorf("expected id.pub: %v", err)
+		t.Fatalf("expected the vault's public key in the cache, got %+v", keys)
 	}
 }
 
-func TestServer_OnlyTheOnDemandVaultWritesPublicKeyFiles(t *testing.T) {
-	defaultVault := writeTestVault(t, "pw", vault.Entry{Name: "ssh/id", Value: testKeyPEM(t)})
-	otherVault := writeTestVault(t, "pw", vault.Entry{Name: "ssh/work", Value: testKeyPEM(t)})
-	dir := filepath.Join(t.TempDir(), "ssh")
-	_, client, _ := startSSHServer(t, SSHConfig{UnlockVault: defaultVault, PublicKeyDir: dir})
-
-	_ = client.Store(otherVault, []byte("pw"), time.Minute)
-	if keys := sshagent.ReadPublicKeys(dir); len(keys) != 0 {
-		t.Errorf("another vault must not write public key files, got %+v", keys)
-	}
-}
-
-func TestServer_ListsKeysWhileLockedWithoutPrompting(t *testing.T) {
+func TestServer_ListsCachedKeysWhileLockedWithoutPrompting(t *testing.T) {
 	key := testKeyPEM(t)
 	vaultPath := writeTestVault(t, "pw", vault.Entry{Name: "ssh/id", Value: key})
 	_, sshSock := lockedSSHServer(t, vaultPath, SSHConfig{
 		PromptPassword: func(string) ([]byte, error) {
-			t.Fatal("listing keys must not prompt when their public key files exist")
+			t.Fatal("listing keys must not prompt when they are cached")
 			return nil, nil
 		},
 	})
 
 	keys := sshKeys(t, sshSock)
 	if len(keys) != 1 || keys[0].Comment != "ssh/id" {
-		t.Fatalf("expected the key from its public key file while locked, got %+v", keys)
+		t.Fatalf("expected the cached key while locked, got %+v", keys)
 	}
 }
 
@@ -492,7 +489,7 @@ func TestServer_SignWhileLockedCancelled(t *testing.T) {
 		t.Error("keys must stay unloaded")
 	}
 	if keys := sshKeys(t, sshSock); len(keys) != 1 {
-		t.Errorf("the key must still be listed from its public key file, got %d", len(keys))
+		t.Errorf("the cached key must still be listed, got %d", len(keys))
 	}
 }
 
@@ -527,10 +524,9 @@ func TestServer_ConcurrentSignsWhileLockedShareOnePrompt(t *testing.T) {
 	}
 }
 
-func TestServer_SSHTimeoutZeroRemovesPublicKeyFiles(t *testing.T) {
+func TestServer_SSHTimeoutZeroRemovesPublicKeyCache(t *testing.T) {
 	vaultPath := writeTestVault(t, "pw", vault.Entry{Name: "ssh/id", Value: testKeyPEM(t)})
-	dir := filepath.Join(t.TempDir(), "ssh")
-	_, client, sshSock := startSSHServer(t, SSHConfig{UnlockVault: vaultPath, PublicKeyDir: dir})
+	_, client, sshSock := startSSHServer(t, SSHConfig{UnlockVault: vaultPath})
 	_ = client.Store(vaultPath, []byte("pw"), time.Minute)
 
 	cfg := &psync.Config{}
@@ -540,8 +536,8 @@ func TestServer_SSHTimeoutZeroRemovesPublicKeyFiles(t *testing.T) {
 	}
 	_ = client.Store(vaultPath, []byte("pw"), time.Minute)
 
-	if keys := sshagent.ReadPublicKeys(dir); len(keys) != 0 {
-		t.Error("ssh-timeout 0 must remove the public key files")
+	if _, err := os.Stat(sshagent.PublicKeysPath(vaultPath)); !os.IsNotExist(err) {
+		t.Error("ssh-timeout 0 must remove the public key cache")
 	}
 	if keys := sshKeys(t, sshSock); len(keys) != 0 {
 		t.Errorf("expected no keys, got %d", len(keys))
@@ -563,5 +559,140 @@ func TestServer_StoreRenewsSSHKeyTTL(t *testing.T) {
 	srv.keyring.Expire(time.Now().Add(5 * time.Minute))
 	if !srv.keyring.Loaded(vaultPath) {
 		t.Error("an unlock must restart the keys' ssh-timeout")
+	}
+}
+
+// twoLockedVaults starts an agent over a vaults dir holding "default" and
+// "work" (passwords "pw" and "workpw"), each with one key, both locked again
+// after a first unlock wrote their public key lists.
+func twoLockedVaults(t *testing.T, cfg SSHConfig) (srv *Server, sshSock, defaultVault, workVault string, defaultKey, workKey ssh.PublicKey) {
+	t.Helper()
+	dir := t.TempDir()
+	dk, wk := testKeyPEM(t), testKeyPEM(t)
+	defaultVault = writeVaultIn(t, dir, "default", "pw", vault.Entry{Name: "ssh/id_ed25519", Value: dk})
+	workVault = writeVaultIn(t, dir, "work", "workpw", vault.Entry{Name: "ssh/aws-prod", Value: wk})
+	cfg.VaultsDir = dir
+	cfg.UnlockVault = defaultVault
+	srv, client, sshSock := startSSHServer(t, cfg)
+	_ = client.Store(defaultVault, []byte("pw"), time.Minute)
+	_ = client.Store(workVault, []byte("workpw"), time.Minute)
+	if err := client.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	return srv, sshSock, defaultVault, workVault, publicKeyOf(t, dk), publicKeyOf(t, wk)
+}
+
+func TestServer_ListsLockedKeysOfEveryVault(t *testing.T) {
+	_, sshSock, _, _, _, _ := twoLockedVaults(t, SSHConfig{
+		PromptPassword: func(string) ([]byte, error) {
+			t.Fatal("listing must not prompt")
+			return nil, nil
+		},
+	})
+
+	keys := sshKeys(t, sshSock)
+	if len(keys) != 2 || keys[0].Comment != "ssh/id_ed25519" || keys[1].Comment != "ssh/aws-prod" {
+		t.Fatalf("expected the keys of both locked vaults, got %+v", keys)
+	}
+}
+
+func TestServer_SignUnlocksOnlyTheVaultHoldingTheKey(t *testing.T) {
+	var messages []string
+	srv, sshSock, defaultVault, workVault, _, workKey := twoLockedVaults(t, SSHConfig{
+		Confirm: func(sshagent.SignRequest) bool { return true },
+		PromptPassword: func(msg string) ([]byte, error) {
+			messages = append(messages, msg)
+			return []byte("workpw"), nil
+		},
+	})
+
+	if err := sshSign(t, sshSock, workKey); err != nil {
+		t.Fatalf("sign with the work key: %v", err)
+	}
+	if len(messages) != 1 || !strings.Contains(messages[0], `"work"`) || !strings.Contains(messages[0], "ssh/aws-prod") {
+		t.Fatalf("expected one prompt naming the work vault and key, got %q", messages)
+	}
+	if !srv.keyring.Loaded(workVault) || srv.keyring.Loaded(defaultVault) {
+		t.Error("only the vault holding the key must be unlocked")
+	}
+	if keys := sshKeys(t, sshSock); len(keys) != 2 {
+		t.Errorf("the default vault's key must still be listed, got %d keys", len(keys))
+	}
+}
+
+func TestServer_UnlockCooldownIsPerVault(t *testing.T) {
+	prompts := 0
+	_, sshSock, _, _, defaultKey, workKey := twoLockedVaults(t, SSHConfig{
+		Confirm: func(sshagent.SignRequest) bool { return true },
+		PromptPassword: func(msg string) ([]byte, error) {
+			prompts++
+			if strings.Contains(msg, `"work"`) {
+				return nil, nil // cancelled
+			}
+			return []byte("pw"), nil
+		},
+	})
+
+	if err := sshSign(t, sshSock, workKey); err == nil {
+		t.Fatal("a cancelled unlock must refuse")
+	}
+	if err := sshSign(t, sshSock, defaultKey); err != nil {
+		t.Fatalf("another vault must not inherit the cooldown: %v", err)
+	}
+	if prompts != 2 {
+		t.Errorf("expected one prompt per vault, got %d", prompts)
+	}
+}
+
+func TestServer_UnlockPromptOffForOneVault(t *testing.T) {
+	prompts := 0
+	_, sshSock, _, workVault, defaultKey, workKey := twoLockedVaults(t, SSHConfig{
+		Confirm: func(sshagent.SignRequest) bool { return true },
+		PromptPassword: func(string) ([]byte, error) {
+			prompts++
+			return []byte("pw"), nil
+		},
+	})
+	cfg := &psync.Config{}
+	_ = cfg.Set("ssh-unlock-prompt", "off")
+	if err := psync.SaveConfig(filepath.Dir(workVault), cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := sshSign(t, sshSock, workKey); err == nil {
+		t.Error("ssh-unlock-prompt off must refuse without a dialog")
+	}
+	if prompts != 0 {
+		t.Fatalf("expected no prompt for the work vault, got %d", prompts)
+	}
+	if err := sshSign(t, sshSock, defaultKey); err != nil || prompts != 1 {
+		t.Errorf("the default vault still unlocks on demand: err %v, %d prompts", err, prompts)
+	}
+}
+
+func TestServer_SSHTimeoutZeroVaultIsNotListed(t *testing.T) {
+	_, sshSock, _, workVault, _, _ := twoLockedVaults(t, SSHConfig{})
+	cfg := &psync.Config{}
+	_ = cfg.Set("ssh-timeout", "0")
+	if err := psync.SaveConfig(filepath.Dir(workVault), cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	if keys := sshKeys(t, sshSock); len(keys) != 1 || keys[0].Comment != "ssh/id_ed25519" {
+		t.Errorf("a vault with ssh-timeout 0 must not be listed, got %+v", keys)
+	}
+}
+
+func TestServer_NoUnlockDialogForMissingVault(t *testing.T) {
+	_, _, sshSock := startSSHServer(t, SSHConfig{
+		UnlockVault: filepath.Join(t.TempDir(), "default", "vault.enc"),
+		PromptPassword: func(string) ([]byte, error) {
+			t.Fatal("no dialog for a vault that does not exist")
+			return nil, nil
+		},
+	})
+
+	if keys := sshKeys(t, sshSock); len(keys) != 0 {
+		t.Errorf("expected no keys, got %d", len(keys))
 	}
 }

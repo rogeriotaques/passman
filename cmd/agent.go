@@ -3,6 +3,7 @@ package cmd
 import (
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 
 	"github.com/rogerio/passman/internal/agent"
@@ -27,15 +28,21 @@ var agentCmd = &cobra.Command{
 		srv := agent.NewServer(sock)
 		if agentSSHSocketPath != "" {
 			ui := app.Prompter
+			// --ssh-vault is <vaults dir>/<name>/vault.enc; its siblings are
+			// the other vaults whose keys the agent lists while locked.
+			vaultsDir := ""
+			if agentSSHVault != "" {
+				vaultsDir = filepath.Dir(filepath.Dir(agentSSHVault))
+			}
 			srv.EnableSSH(agent.SSHConfig{
 				SocketPath: agentSSHSocketPath,
 				Confirm: func(req sshagent.SignRequest) bool {
 					ok, err := ui.Confirm(req.Message())
 					return err == nil && ok
 				},
+				VaultsDir:      vaultsDir,
 				UnlockVault:    agentSSHVault,
 				PromptPassword: ui.Secret,
-				PublicKeyDir:   app.SSHPublicKeyDir,
 			})
 		}
 		stopOnSignal(srv)

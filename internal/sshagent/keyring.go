@@ -100,9 +100,11 @@ type source struct {
 
 // LockedKey is the public half of a key whose vault is locked. Listing it
 // keeps ssh from falling back to reading its IdentityFile as a private key.
+// Source is the vault that holds the private key.
 type LockedKey struct {
-	Name string
-	Key  ssh.PublicKey
+	Name   string
+	Key    ssh.PublicKey
+	Source string
 }
 
 // Keyring holds the keys of one or more vaults, grouped by source so a vault
@@ -118,11 +120,11 @@ type Keyring struct {
 	OnEmpty func()
 
 	// Locked, when set, returns keys to list while their vault is locked.
-	// UnlockForSign runs when a client asks to sign with one of them; it reports
-	// whether the user unlocked the vault for this request, which then counts
-	// as the approval.
+	// UnlockForSign runs when a client asks to sign with one of them, with
+	// the key's Source; it reports whether the user unlocked that vault for
+	// this request, which then counts as the approval.
 	Locked        func() []LockedKey
-	UnlockForSign func(req SignRequest) bool
+	UnlockForSign func(src string, req SignRequest) bool
 }
 
 func NewKeyring(confirm Confirmer) *Keyring {
@@ -332,19 +334,19 @@ func (k *Keyring) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Sign
 }
 
 func (k *Keyring) sign(key ssh.PublicKey, data []byte, flags agent.SignatureFlags, req SignRequest) (*ssh.Signature, error) {
-	lk, ok := k.find(key)
 	unlocked := false
-	if !ok {
-		name, locked := k.lockedName(key)
+	if _, ok := k.find(key); !ok {
+		lk, locked := k.lockedKey(key)
 		if !locked {
 			return nil, errKeyNotFound
 		}
-		req.KeyName = name
+		req.KeyName = lk.Name
 		req.Fingerprint = ssh.FingerprintSHA256(key)
-		unlocked = k.UnlockForSign != nil && k.UnlockForSign(req)
-		if lk, ok = k.find(key); !ok {
-			return nil, ErrDenied
-		}
+		unlocked = k.UnlockForSign != nil && k.UnlockForSign(lk.Source, req)
+	}
+	lk, ok := k.find(key)
+	if !ok {
+		return nil, ErrDenied
 	}
 	if lk.confirm {
 		req.KeyName = lk.name
@@ -358,17 +360,17 @@ func (k *Keyring) sign(key ssh.PublicKey, data []byte, flags agent.SignatureFlag
 	return signWithFlags(lk.signer, data, flags)
 }
 
-func (k *Keyring) lockedName(key ssh.PublicKey) (string, bool) {
+func (k *Keyring) lockedKey(key ssh.PublicKey) (LockedKey, bool) {
 	if k.Locked == nil {
-		return "", false
+		return LockedKey{}, false
 	}
 	want := key.Marshal()
 	for _, lk := range k.Locked() {
 		if bytes.Equal(lk.Key.Marshal(), want) {
-			return lk.Name, true
+			return lk, true
 		}
 	}
-	return "", false
+	return LockedKey{}, false
 }
 
 // grant records an approval the user gave outside the confirmer (typing the

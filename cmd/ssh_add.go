@@ -24,8 +24,8 @@ var sshAddCmd = &cobra.Command{
 it in the vault so the agent can serve it. The entry is named ` + sshKeyPrefix + `<file name>
 unless --name is given. The file itself is left untouched.
 
-For the default vault, the key's public key file is written to ~/.passman/ssh/
-and the IdentityFile line for ~/.ssh/config is printed.`,
+The public key file next to it (<file>.pub) is created when missing: ssh uses
+it to pick this key from the agent, so keep it and delete only the private key.`,
 	Example: `  passman ssh add ~/.ssh/id_ed25519
   passman ssh add ~/.ssh/aws.pem --name ssh/aws-prod`,
 	Args: cobra.ExactArgs(1),
@@ -70,11 +70,18 @@ and the IdentityFile line for ~/.ssh/config is printed.`,
 		pub := signer.PublicKey()
 		fmt.Fprintf(app.Out, "Added %s\n", describeKey(name, pub))
 		fmt.Fprintf(app.Out, "Public key: %s", ssh.MarshalAuthorizedKey(pub))
-		if path, ok := app.identityFiles(v)[name]; ok {
-			fmt.Fprintf(app.Out, "Public key file: %s\n", path)
-			fmt.Fprintf(app.Out, "Use it in ~/.ssh/config so ssh picks this key:\n  IdentityFile %s\n", path)
+
+		// ssh needs <key file>.pub to pick this key from the agent once the
+		// private key file is gone.
+		pubPath := keyPath + ".pub"
+		status, err := ensurePublicKeyFile(pubPath, pub, name)
+		if err != nil {
+			fmt.Fprintf(app.ErrOut, "Warning: %v\n", err)
+		} else {
+			reportPublicKeyFile(pubPath, name, status)
 		}
-		fmt.Fprintln(app.Out, "The agent serves this key once the vault is unlocked. Keep a backup of the file before deleting it.")
+		fmt.Fprintf(app.Out, "The agent serves this key once the vault is unlocked. Keep %s: ssh uses it to pick this key.\n", tildePath(pubPath))
+		fmt.Fprintf(app.Out, "After backing it up, you can delete the private key: rm %s\n", tildePath(keyPath))
 		return nil
 	},
 }

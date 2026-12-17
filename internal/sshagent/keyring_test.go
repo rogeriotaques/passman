@@ -538,7 +538,7 @@ func TestKeyring_SignLockedKeyUnlocksAndCountsAsApproval(t *testing.T) {
 	kr := NewKeyring(func(SignRequest) bool { prompts++; return true })
 	kr.Locked = func() []LockedKey { return []LockedKey{{Name: "ssh/id", Key: edPub}} }
 	var asked SignRequest
-	kr.UnlockForSign = func(req SignRequest) bool {
+	kr.UnlockForSign = func(_ string, req SignRequest) bool {
 		asked = req
 		kr.Load("v1", []vault.Entry{{Name: "ssh/id", Value: edKey}}, LoadOptions{TTL: time.Hour, Confirm: true, ConfirmGrace: time.Minute})
 		return true
@@ -572,7 +572,7 @@ func TestKeyring_SignLockedKeyCancelled(t *testing.T) {
 	_, pub := ed25519PEM(t)
 	kr := NewKeyring(func(SignRequest) bool { t.Fatal("no confirm dialog after a cancelled unlock"); return false })
 	kr.Locked = func() []LockedKey { return []LockedKey{{Name: "ssh/id", Key: pub}} }
-	kr.UnlockForSign = func(SignRequest) bool { return false }
+	kr.UnlockForSign = func(string, SignRequest) bool { return false }
 
 	if _, err := kr.Sign(pub, []byte("x")); !errors.Is(err, ErrDenied) {
 		t.Errorf("expected ErrDenied, got %v", err)
@@ -584,7 +584,7 @@ func TestKeyring_SignLockedKeyUnlockedByAnotherRequestStillConfirms(t *testing.T
 	prompts := 0
 	kr := NewKeyring(func(SignRequest) bool { prompts++; return true })
 	kr.Locked = func() []LockedKey { return []LockedKey{{Name: "ssh/id", Key: edPub}} }
-	kr.UnlockForSign = func(SignRequest) bool {
+	kr.UnlockForSign = func(string, SignRequest) bool {
 		kr.Load("v1", []vault.Entry{{Name: "ssh/id", Value: edKey}}, LoadOptions{TTL: time.Hour, Confirm: true})
 		return false // keys loaded, but not by this request's password
 	}
@@ -602,7 +602,10 @@ func TestKeyring_SignUnknownKeyDoesNotUnlock(t *testing.T) {
 	_, other := ed25519PEM(t)
 	kr := NewKeyring(allow)
 	kr.Locked = func() []LockedKey { return []LockedKey{{Name: "ssh/id", Key: locked}} }
-	kr.UnlockForSign = func(SignRequest) bool { t.Fatal("must not unlock for a key the vault does not hold"); return false }
+	kr.UnlockForSign = func(string, SignRequest) bool {
+		t.Fatal("must not unlock for a key the vault does not hold")
+		return false
+	}
 
 	if _, err := kr.Sign(other, []byte("x")); err == nil || errors.Is(err, ErrDenied) {
 		t.Errorf("expected key not found, got %v", err)
