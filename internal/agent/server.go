@@ -52,6 +52,7 @@ type sshState struct {
 	loaded           map[string]vaultStamp
 	lastUnlockPrompt time.Time
 	unlockFailures   uint
+	unlockMu         sync.Mutex
 }
 
 type vaultStamp struct {
@@ -91,6 +92,8 @@ func (s *Server) EnableSSH(cfg SSHConfig) {
 	s.ssh = &sshState{cfg: cfg, loaded: make(map[string]vaultStamp)}
 	if cfg.UnlockVault != "" {
 		s.keyring.OnEmpty = s.unlockOnDemand
+		s.keyring.Locked = s.lockedKeys
+		s.keyring.UnlockForSign = s.unlockForSign
 	}
 }
 
@@ -204,8 +207,10 @@ func (s *Server) handleStore(req *Request) *Response {
 	return &Response{OK: true}
 }
 
-// loadSSHKeys serves the private keys of an unlocked vault. The vault is read
-// again only when its file or password changed since the last load.
+// loadSSHKeys serves the private keys of an unlocked vault and records their
+// public halves next to it. The vault is read again only when its file or
+// password changed since the last load, or its keys are no longer loaded;
+// otherwise the keys' TTL is just renewed.
 func (s *Server) loadSSHKeys(vaultPath string, password []byte) {
 	info, err := os.Stat(vaultPath)
 	if err != nil {
@@ -213,17 +218,21 @@ func (s *Server) loadSSHKeys(vaultPath string, password []byte) {
 		return
 	}
 
+	cfg, err := psync.LoadConfig(filepath.Dir(vaultPath))
+	if err != nil || cfg.SSHKeyTTL() == 0 {
+		s.forgetVault(vaultPath)
+		if err == nil {
+			_ = sshagent.WritePublicKeys(sshagent.PublicKeysPath(vaultPath), nil)
+		}
+		return
+	}
+
 	s.mu.Lock()
 	prev, seen := s.ssh.loaded[vaultPath]
 	s.mu.Unlock()
 	if seen && prev.modTime.Equal(info.ModTime()) && prev.size == info.Size() &&
-		subtle.ConstantTimeCompare(prev.password, password) == 1 {
-		return
-	}
-
-	cfg, err := psync.LoadConfig(filepath.Dir(vaultPath))
-	if err != nil || cfg.SSHKeyTTL() == 0 {
-		s.forgetVault(vaultPath)
+		subtle.ConstantTimeCompare(prev.password, password) == 1 &&
+		s.keyring.Extend(vaultPath, cfg.SSHKeyTTL()) {
 		return
 	}
 
@@ -240,6 +249,7 @@ func (s *Server) loadSSHKeys(vaultPath string, password []byte) {
 		ConfirmGrace: cfg.SSHConfirmGrace(),
 		ConfirmMax:   cfg.SSHConfirmMax(),
 	})
+	_ = sshagent.WritePublicKeys(sshagent.PublicKeysPath(vaultPath), v.Entries)
 
 	pw := make([]byte, len(password))
 	copy(pw, password)
@@ -271,11 +281,48 @@ func (s *Server) forgetAllVaults() {
 	s.mu.Unlock()
 }
 
-// unlockOnDemand runs when an SSH client asks for keys while none are loaded.
-// It unlocks the configured vault for SSH only: the master password is not
-// cached for other commands, so a client cannot widen its access by
-// triggering this prompt.
+// unlockOnDemand runs when an SSH client asks for keys while none are loaded
+// and none are known from the public key cache (first use after `ssh add`
+// on an older agent, or the cache was removed).
 func (s *Server) unlockOnDemand() {
+	s.promptUnlock("Unlock the passman vault to use your SSH keys.\n\nMaster password:")
+}
+
+// unlockForSign runs when a client asks to sign with a key listed from the
+// public key cache. It reports whether the user typed the master password for
+// this request.
+func (s *Server) unlockForSign(req sshagent.SignRequest) bool {
+	return s.promptUnlock(req.Message() + "\n\nThe passman vault is locked. Enter the master password to unlock it and allow this signature:")
+}
+
+// lockedKeys lists the public key cache of the on-demand vault while its keys
+// are not loaded.
+func (s *Server) lockedKeys() []sshagent.LockedKey {
+	vaultPath := s.ssh.cfg.UnlockVault
+	if s.keyring.Loaded(vaultPath) {
+		return nil
+	}
+	cfg, err := psync.LoadConfig(filepath.Dir(vaultPath))
+	if err != nil || cfg.SSHKeyTTL() == 0 {
+		return nil
+	}
+	return sshagent.ReadPublicKeys(sshagent.PublicKeysPath(vaultPath))
+}
+
+// promptUnlock unlocks the on-demand vault for SSH only: the master password
+// is not cached for other commands, so a client cannot widen its access by
+// triggering this prompt. Prompts are serialized so concurrent connections
+// share one dialog. It reports whether the user typed the password and the
+// keys were loaded.
+func (s *Server) promptUnlock(message string) bool {
+	s.ssh.unlockMu.Lock()
+	defer s.ssh.unlockMu.Unlock()
+
+	vaultPath := s.ssh.cfg.UnlockVault
+	if s.keyring.Loaded(vaultPath) {
+		return false
+	}
+
 	s.mu.Lock()
 	cooldown := unlockCooldown << s.ssh.unlockFailures
 	if cooldown > unlockMaxCooldown || cooldown <= 0 {
@@ -287,29 +334,32 @@ func (s *Server) unlockOnDemand() {
 	}
 	s.mu.Unlock()
 	if tooSoon {
-		return
+		return false
 	}
 
-	vaultPath := s.ssh.cfg.UnlockVault
 	cfg, err := psync.LoadConfig(filepath.Dir(vaultPath))
 	if err != nil || !cfg.SSHUnlockPromptEnabled() {
-		return
+		return false
 	}
 
-	var password []byte
-	if !cfg.NoPassword {
-		if s.ssh.cfg.PromptPassword == nil {
-			return
-		}
-		password, err = s.ssh.cfg.PromptPassword("Unlock the passman vault to use your SSH keys.\n\nMaster password:")
-		if err != nil || len(password) == 0 {
-			s.recordUnlockAttempt(false)
-			return
-		}
-		defer zeroBytes(password)
+	if cfg.NoPassword {
+		s.loadSSHKeys(vaultPath, nil)
+		return false
 	}
+	if s.ssh.cfg.PromptPassword == nil {
+		return false
+	}
+	password, err := s.ssh.cfg.PromptPassword(message)
+	if err != nil || len(password) == 0 {
+		s.recordUnlockAttempt(false)
+		return false
+	}
+	defer zeroBytes(password)
+
 	s.loadSSHKeys(vaultPath, password)
-	s.recordUnlockAttempt(!s.keyring.Empty())
+	ok := s.keyring.Loaded(vaultPath)
+	s.recordUnlockAttempt(ok)
+	return ok
 }
 
 func (s *Server) recordUnlockAttempt(ok bool) {

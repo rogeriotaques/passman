@@ -1,12 +1,15 @@
 package agent
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/pem"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -127,6 +130,22 @@ func TestServer_StoreReloadsWhenVaultChanges(t *testing.T) {
 	_ = client.Store(vaultPath, []byte("pw"), time.Minute)
 	if keys := sshKeys(t, sshSock); len(keys) != 2 {
 		t.Errorf("expected 2 keys after the vault changed, got %d", len(keys))
+	}
+}
+
+func TestServer_StoreReloadsKeysAfterTheyExpired(t *testing.T) {
+	vaultPath := writeTestVault(t, "pw", vault.Entry{Name: "ssh/id", Value: testKeyPEM(t)})
+	srv, client, sshSock := startSSHServer(t, SSHConfig{})
+
+	_ = client.Store(vaultPath, []byte("pw"), time.Minute)
+	srv.keyring.Expire(time.Now().Add(24 * time.Hour))
+	if keys := sshKeys(t, sshSock); len(keys) != 0 {
+		t.Fatalf("expected the keys to have expired, got %d", len(keys))
+	}
+
+	_ = client.Store(vaultPath, []byte("pw"), time.Minute)
+	if keys := sshKeys(t, sshSock); len(keys) != 1 {
+		t.Errorf("an unlock after the keys expired must load them again, got %d", len(keys))
 	}
 }
 
@@ -322,5 +341,207 @@ func TestServer_StartReturnsOnlyAfterCleanup(t *testing.T) {
 		if _, err := os.Stat(p); !os.IsNotExist(err) {
 			t.Errorf("%s still on disk when Start returned", filepath.Base(p))
 		}
+	}
+}
+
+func sshSign(t *testing.T, sshSock string, key ssh.PublicKey) error {
+	t.Helper()
+	conn, err := net.Dial("unix", sshSock)
+	if err != nil {
+		t.Fatalf("dial ssh socket: %v", err)
+	}
+	defer conn.Close()
+	data := []byte("challenge")
+	sig, err := sshagentproto.NewClient(conn).Sign(key, data)
+	if err != nil {
+		return err
+	}
+	if err := key.Verify(data, sig); err != nil {
+		t.Fatalf("signature does not verify: %v", err)
+	}
+	return nil
+}
+
+func publicKeyOf(t *testing.T, pemKey string) ssh.PublicKey {
+	t.Helper()
+	signer, err := ssh.ParsePrivateKey([]byte(pemKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return signer.PublicKey()
+}
+
+// lockedSSHServer starts an agent that unlocks vaultPath on demand, unlocks
+// it once so the public key cache exists, then locks it again.
+func lockedSSHServer(t *testing.T, vaultPath string, cfg SSHConfig) (*Server, string) {
+	t.Helper()
+	cfg.UnlockVault = vaultPath
+	srv, client, sshSock := startSSHServer(t, cfg)
+	if err := client.Store(vaultPath, []byte("pw"), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	return srv, sshSock
+}
+
+func TestServer_StoreWritesPublicKeyCache(t *testing.T) {
+	key := testKeyPEM(t)
+	vaultPath := writeTestVault(t, "pw", vault.Entry{Name: "ssh/id", Value: key}, vault.Entry{Name: "token", Value: "x"})
+	_, client, _ := startSSHServer(t, SSHConfig{})
+
+	_ = client.Store(vaultPath, []byte("pw"), time.Minute)
+	keys := sshagent.ReadPublicKeys(sshagent.PublicKeysPath(vaultPath))
+	if len(keys) != 1 || keys[0].Name != "ssh/id" || !bytes.Equal(keys[0].Key.Marshal(), publicKeyOf(t, key).Marshal()) {
+		t.Fatalf("expected the vault's public key in the cache, got %+v", keys)
+	}
+}
+
+func TestServer_ListsCachedKeysWhileLockedWithoutPrompting(t *testing.T) {
+	key := testKeyPEM(t)
+	vaultPath := writeTestVault(t, "pw", vault.Entry{Name: "ssh/id", Value: key})
+	_, sshSock := lockedSSHServer(t, vaultPath, SSHConfig{
+		PromptPassword: func(string) ([]byte, error) {
+			t.Fatal("listing keys must not prompt when they are cached")
+			return nil, nil
+		},
+	})
+
+	keys := sshKeys(t, sshSock)
+	if len(keys) != 1 || keys[0].Comment != "ssh/id" {
+		t.Fatalf("expected the cached key while locked, got %+v", keys)
+	}
+}
+
+func TestServer_SignWhileLockedUnlocksOnce(t *testing.T) {
+	key := testKeyPEM(t)
+	vaultPath := writeTestVault(t, "pw", vault.Entry{Name: "ssh/id", Value: key})
+	prompts, confirms := 0, 0
+	var message string
+	_, sshSock := lockedSSHServer(t, vaultPath, SSHConfig{
+		Confirm: func(sshagent.SignRequest) bool { confirms++; return true },
+		PromptPassword: func(msg string) ([]byte, error) {
+			prompts++
+			message = msg
+			return []byte("pw"), nil
+		},
+	})
+
+	pub := publicKeyOf(t, key)
+	if err := sshSign(t, sshSock, pub); err != nil {
+		t.Fatalf("sign after unlock: %v", err)
+	}
+	if prompts != 1 || confirms != 0 {
+		t.Errorf("expected one password prompt and no Allow dialog, got %d prompts, %d confirms", prompts, confirms)
+	}
+	if !strings.Contains(message, "ssh/id") || !strings.Contains(message, "locked") {
+		t.Errorf("prompt should name the key and say the vault is locked: %q", message)
+	}
+
+	if err := sshSign(t, sshSock, pub); err != nil {
+		t.Fatal(err)
+	}
+	if prompts != 1 {
+		t.Errorf("keys stay loaded after the unlock, got %d prompts", prompts)
+	}
+}
+
+func TestServer_SignWhileLockedCancelled(t *testing.T) {
+	key := testKeyPEM(t)
+	vaultPath := writeTestVault(t, "pw", vault.Entry{Name: "ssh/id", Value: key})
+	prompts := 0
+	srv, sshSock := lockedSSHServer(t, vaultPath, SSHConfig{
+		Confirm: func(sshagent.SignRequest) bool { t.Fatal("no Allow dialog after a cancelled unlock"); return false },
+		PromptPassword: func(string) ([]byte, error) {
+			prompts++
+			return nil, nil
+		},
+	})
+
+	pub := publicKeyOf(t, key)
+	if err := sshSign(t, sshSock, pub); err == nil {
+		t.Fatal("a cancelled unlock must refuse the signature")
+	}
+	if err := sshSign(t, sshSock, pub); err == nil {
+		t.Fatal("a refusal inside the cooldown must not sign")
+	}
+	if prompts != 1 {
+		t.Errorf("expected one prompt inside the cooldown, got %d", prompts)
+	}
+	if srv.keyring.Loaded(vaultPath) {
+		t.Error("keys must stay unloaded")
+	}
+	if keys := sshKeys(t, sshSock); len(keys) != 1 {
+		t.Errorf("the cached key must still be listed, got %d", len(keys))
+	}
+}
+
+func TestServer_ConcurrentSignsWhileLockedShareOnePrompt(t *testing.T) {
+	key := testKeyPEM(t)
+	vaultPath := writeTestVault(t, "pw", vault.Entry{Name: "ssh/id", Value: key})
+	var mu sync.Mutex
+	prompts := 0
+	_, sshSock := lockedSSHServer(t, vaultPath, SSHConfig{
+		Confirm: func(sshagent.SignRequest) bool { return true },
+		PromptPassword: func(string) ([]byte, error) {
+			mu.Lock()
+			prompts++
+			mu.Unlock()
+			time.Sleep(100 * time.Millisecond)
+			return []byte("pw"), nil
+		},
+	})
+
+	pub := publicKeyOf(t, key)
+	errs := make(chan error, 3)
+	for i := 0; i < 3; i++ {
+		go func() { errs <- sshSign(t, sshSock, pub) }()
+	}
+	for i := 0; i < 3; i++ {
+		if err := <-errs; err != nil {
+			t.Errorf("sign: %v", err)
+		}
+	}
+	if prompts != 1 {
+		t.Errorf("expected one shared prompt, got %d", prompts)
+	}
+}
+
+func TestServer_SSHTimeoutZeroRemovesPublicKeyCache(t *testing.T) {
+	vaultPath := writeTestVault(t, "pw", vault.Entry{Name: "ssh/id", Value: testKeyPEM(t)})
+	_, client, sshSock := startSSHServer(t, SSHConfig{UnlockVault: vaultPath})
+	_ = client.Store(vaultPath, []byte("pw"), time.Minute)
+
+	cfg := &psync.Config{}
+	_ = cfg.Set("ssh-timeout", "0")
+	if err := psync.SaveConfig(filepath.Dir(vaultPath), cfg); err != nil {
+		t.Fatal(err)
+	}
+	_ = client.Store(vaultPath, []byte("pw"), time.Minute)
+
+	if _, err := os.Stat(sshagent.PublicKeysPath(vaultPath)); !os.IsNotExist(err) {
+		t.Error("ssh-timeout 0 must remove the public key cache")
+	}
+	if keys := sshKeys(t, sshSock); len(keys) != 0 {
+		t.Errorf("expected no keys, got %d", len(keys))
+	}
+}
+
+func TestServer_StoreRenewsSSHKeyTTL(t *testing.T) {
+	vaultPath := writeTestVault(t, "pw", vault.Entry{Name: "ssh/id", Value: testKeyPEM(t)})
+	cfg := &psync.Config{}
+	_ = cfg.Set("ssh-timeout", "10")
+	if err := psync.SaveConfig(filepath.Dir(vaultPath), cfg); err != nil {
+		t.Fatal(err)
+	}
+	srv, client, _ := startSSHServer(t, SSHConfig{})
+
+	_ = client.Store(vaultPath, []byte("pw"), time.Minute)
+	srv.keyring.Extend(vaultPath, time.Minute) // as if 9 of the 10 minutes had passed
+	_ = client.Store(vaultPath, []byte("pw"), time.Minute)
+	srv.keyring.Expire(time.Now().Add(5 * time.Minute))
+	if !srv.keyring.Loaded(vaultPath) {
+		t.Error("an unlock must restart the keys' ssh-timeout")
 	}
 }

@@ -250,11 +250,11 @@ passman vault config session-timeout 30
 | `auto-sync` | `on` / `off` | `off` | Automatically sync after writes |
 | `session-timeout` | minutes | `15` | Minutes before cached password expires (0 to disable) |
 | `git` | set `git@github.com:user/vault.git` | | Set the git remote for the vault (initialises the repository on branch `main` if needed) |
-| `ssh-timeout` | minutes | `480` | Minutes the agent serves this vault's SSH keys after an unlock (0 disables SSH keys for the vault) |
+| `ssh-timeout` | minutes | `480` | Minutes the agent serves this vault's SSH keys after an unlock; each unlock restarts the count (0 disables SSH keys for the vault) |
 | `ssh-confirm` | `on` / `off` | `on` | Ask for approval (dialog) before SSH signatures |
 | `ssh-confirm-grace` | seconds | `60` | After an approval, the same program may use the same key without asking for this long (0 asks every time) |
 | `ssh-confirm-max` | minutes | `60` | Each use restarts the grace period, but an approval never lasts longer than this (0: the grace counts from the approval only) |
-| `ssh-unlock-prompt` | `on` / `off` | `on` | Let the agent offer to unlock this vault (dialog) when ssh finds no keys loaded |
+| `ssh-unlock-prompt` | `on` / `off` | `on` | Let the agent offer to unlock this vault (dialog) when ssh needs one of its keys while it is locked |
 
 ---
 
@@ -394,9 +394,10 @@ export SSH_ASKPASS_REQUIRE='force'
 set otherwise, which terminals on macOS never do.
 
 `ssh env` also starts the agent when it is not running (after a reboot or
-logout), so `SSH_AUTH_SOCK` always points at a live socket. The agent then
-offers to unlock the default vault the first time a client lists keys (ssh
-connecting, `ssh-add -l`). With `force`, every ssh
+logout), so `SSH_AUTH_SOCK` always points at a live socket. While the default
+vault is locked, the agent still lists its public keys, and offers to unlock
+the vault when ssh asks for a signature (see [SSH agent](#ssh-agent)). With
+`force`, every ssh
 prompt (passphrases, host key confirmations, passwords) goes through
 `passman ssh askpass`, which answers on your terminal when there is one and
 through a dialog when there is not.
@@ -439,15 +440,17 @@ passman --vault work unlock && ./deploy.sh
   vault is really unlocked.
 - Status goes to stderr; nothing is written to stdout.
 - A vault without a password succeeds immediately ("nothing to unlock").
-- Also loads the vault's SSH keys into the agent, like any other unlock.
+- Also loads the vault's SSH keys into the agent, like any other unlock, and
+  restarts their `ssh-timeout` (keys that already expired are loaded again).
 
 ---
 
 ### lock
 
 Immediately clear all cached master passwords and loaded SSH keys from the
-background agent. The next vault operation will prompt for the password again,
-and ssh finds no keys until a vault is unlocked.
+background agent. The next vault operation will prompt for the password again.
+ssh still sees the default vault's public keys, and the first signature asks
+to unlock it.
 
 ```bash
 passman lock
@@ -505,7 +508,28 @@ The same background agent serves the SSH agent protocol on
 
 - Whenever a vault is unlocked (any command that reads it), the agent loads the
   vault's private keys and serves them for `ssh-timeout` minutes (default 8
-  hours). `passman lock` drops them immediately.
+  hours); each unlock restarts that count. `passman lock` drops them
+  immediately.
+- Each load also writes the keys' public halves to `ssh-keys.pub` next to the
+  vault (authorized_keys format, `0600`, kept out of git sync). While the
+  default vault is locked, the agent lists those public keys, so ssh never
+  falls back to reading an `IdentityFile ~/.ssh/<key>.pub` as a private key
+  (the misleading "UNPROTECTED PRIVATE KEY FILE" error). `ssh-add -l` works
+  without a prompt.
+- When ssh asks for a signature with a key of the locked default vault, the
+  agent shows a password dialog naming the requesting process and the key.
+  Typing the master password unlocks the vault and counts as the approval
+  (no separate Deny/Allow dialog, and the grace period below starts). If you
+  cancel, ssh reports `agent refused operation`. The unlock loads SSH keys
+  only: the master password is not cached for other commands, so a program
+  connecting to the socket cannot widen its access by triggering the prompt.
+  Prompts are rate-limited: 10 seconds, doubling after each cancelled prompt
+  (up to 15 minutes), reset by a successful unlock; inside that window
+  signatures are refused without a dialog. `passman unlock` always works.
+  Turn the prompt off with `passman vault config ssh-unlock-prompt off` to
+  unlock only explicitly.
+- Before the cache exists (keys added with an older version and no unlock
+  since), the agent offers the unlock when ssh lists keys instead.
 - Private keys never leave the agent. ssh only receives signatures, and with
   `ssh-confirm on` (the default) a signature pops a Deny/Allow dialog naming
   the requesting process and the key. One approval covers the same program
@@ -514,17 +538,10 @@ The same background agent serves the SSH agent protocol on
   restarts that window, up to `ssh-confirm-max` minutes after the approval,
   so steady work is not interrupted while an idle approval still lapses
   quickly. A denial revokes the approval; `passman lock` clears them all.
-- If ssh asks for keys while none are loaded, the agent offers to unlock the
-  default vault through a dialog. That unlock loads SSH keys only: the master
-  password is not cached for other commands, so a program connecting to the
-  socket cannot widen its access by triggering the prompt. Prompts are
-  rate-limited: 10 seconds, doubling after each cancelled prompt (up to 15
-  minutes), reset by a successful unlock. Turn the prompt off with
-  `passman vault config ssh-unlock-prompt off` and unlock explicitly with
-  `passman ssh list` instead.
 - `ssh-add` cannot add, remove, or lock keys in this agent: the vault is the
   only way in or out.
-- A vault with `ssh-timeout 0` never contributes keys.
+- A vault with `ssh-timeout 0` never contributes keys, and its public key
+  cache is removed.
 
 ## Security
 

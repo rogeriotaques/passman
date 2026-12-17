@@ -505,3 +505,122 @@ func TestKeyring_ConfirmMaxZeroKeepsFixedWindow(t *testing.T) {
 		t.Errorf("without ConfirmMax the grace must count from the approval, got %d prompts", prompts)
 	}
 }
+
+func TestKeyring_ListsLockedKeysWithoutOnEmpty(t *testing.T) {
+	_, pub := ed25519PEM(t)
+	kr := NewKeyring(allow)
+	kr.Locked = func() []LockedKey { return []LockedKey{{Name: "ssh/id", Key: pub}} }
+	kr.OnEmpty = func() { t.Fatal("OnEmpty must not run while locked keys can be listed") }
+
+	keys, err := kr.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 1 || keys[0].Comment != "ssh/id" || !bytes.Equal(keys[0].Marshal(), pub.Marshal()) {
+		t.Fatalf("expected the locked key to be listed, got %+v", keys)
+	}
+}
+
+func TestKeyring_LockedKeyNotListedTwiceWhenLoaded(t *testing.T) {
+	edKey, edPub := ed25519PEM(t)
+	kr := NewKeyring(allow)
+	kr.Locked = func() []LockedKey { return []LockedKey{{Name: "ssh/id", Key: edPub}} }
+	kr.Load("v1", []vault.Entry{{Name: "ssh/id", Value: edKey}}, LoadOptions{TTL: time.Hour})
+
+	if keys, _ := kr.List(); len(keys) != 1 {
+		t.Errorf("expected 1 key, got %d", len(keys))
+	}
+}
+
+func TestKeyring_SignLockedKeyUnlocksAndCountsAsApproval(t *testing.T) {
+	edKey, edPub := ed25519PEM(t)
+	prompts := 0
+	kr := NewKeyring(func(SignRequest) bool { prompts++; return true })
+	kr.Locked = func() []LockedKey { return []LockedKey{{Name: "ssh/id", Key: edPub}} }
+	var asked SignRequest
+	kr.UnlockForSign = func(req SignRequest) bool {
+		asked = req
+		kr.Load("v1", []vault.Entry{{Name: "ssh/id", Value: edKey}}, LoadOptions{TTL: time.Hour, Confirm: true, ConfirmGrace: time.Minute})
+		return true
+	}
+	req := SignRequest{PeerPID: 10, PeerName: "/usr/bin/ssh"}
+
+	data := []byte("x")
+	sig, err := kr.sign(edPub, data, 0, req)
+	if err != nil {
+		t.Fatalf("sign: %v", err)
+	}
+	if err := edPub.Verify(data, sig); err != nil {
+		t.Errorf("signature does not verify: %v", err)
+	}
+	if asked.KeyName != "ssh/id" || asked.Fingerprint != ssh.FingerprintSHA256(edPub) || asked.PeerName != "/usr/bin/ssh" {
+		t.Errorf("unlock got %+v", asked)
+	}
+	if prompts != 0 {
+		t.Errorf("typing the password is the approval, got %d confirm dialogs", prompts)
+	}
+
+	if _, err := kr.sign(edPub, data, 0, req); err != nil {
+		t.Fatal(err)
+	}
+	if prompts != 0 {
+		t.Errorf("the unlock must start the grace period for this program, got %d dialogs", prompts)
+	}
+}
+
+func TestKeyring_SignLockedKeyCancelled(t *testing.T) {
+	_, pub := ed25519PEM(t)
+	kr := NewKeyring(func(SignRequest) bool { t.Fatal("no confirm dialog after a cancelled unlock"); return false })
+	kr.Locked = func() []LockedKey { return []LockedKey{{Name: "ssh/id", Key: pub}} }
+	kr.UnlockForSign = func(SignRequest) bool { return false }
+
+	if _, err := kr.Sign(pub, []byte("x")); !errors.Is(err, ErrDenied) {
+		t.Errorf("expected ErrDenied, got %v", err)
+	}
+}
+
+func TestKeyring_SignLockedKeyUnlockedByAnotherRequestStillConfirms(t *testing.T) {
+	edKey, edPub := ed25519PEM(t)
+	prompts := 0
+	kr := NewKeyring(func(SignRequest) bool { prompts++; return true })
+	kr.Locked = func() []LockedKey { return []LockedKey{{Name: "ssh/id", Key: edPub}} }
+	kr.UnlockForSign = func(SignRequest) bool {
+		kr.Load("v1", []vault.Entry{{Name: "ssh/id", Value: edKey}}, LoadOptions{TTL: time.Hour, Confirm: true})
+		return false // keys loaded, but not by this request's password
+	}
+
+	if _, err := kr.Sign(edPub, []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if prompts != 1 {
+		t.Errorf("expected the regular confirm dialog, got %d", prompts)
+	}
+}
+
+func TestKeyring_SignUnknownKeyDoesNotUnlock(t *testing.T) {
+	_, locked := ed25519PEM(t)
+	_, other := ed25519PEM(t)
+	kr := NewKeyring(allow)
+	kr.Locked = func() []LockedKey { return []LockedKey{{Name: "ssh/id", Key: locked}} }
+	kr.UnlockForSign = func(SignRequest) bool { t.Fatal("must not unlock for a key the vault does not hold"); return false }
+
+	if _, err := kr.Sign(other, []byte("x")); err == nil || errors.Is(err, ErrDenied) {
+		t.Errorf("expected key not found, got %v", err)
+	}
+}
+
+func TestKeyring_Extend(t *testing.T) {
+	k1, _ := ed25519PEM(t)
+	kr := NewKeyring(allow)
+	if kr.Extend("v1", time.Hour) {
+		t.Error("Extend must report false for a source without keys")
+	}
+	kr.Load("v1", []vault.Entry{{Name: "a", Value: k1}}, LoadOptions{TTL: time.Minute})
+	if !kr.Extend("v1", time.Hour) || !kr.Loaded("v1") {
+		t.Fatal("Extend must keep a loaded source")
+	}
+	kr.Expire(time.Now().Add(30 * time.Minute))
+	if !kr.Loaded("v1") {
+		t.Error("the extended TTL must outlive the original one")
+	}
+}

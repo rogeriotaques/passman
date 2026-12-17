@@ -98,6 +98,13 @@ type source struct {
 	expiresAt time.Time
 }
 
+// LockedKey is the public half of a key whose vault is locked. Listing it
+// keeps ssh from falling back to reading its IdentityFile as a private key.
+type LockedKey struct {
+	Name string
+	Key  ssh.PublicKey
+}
+
 // Keyring holds the keys of one or more vaults, grouped by source so a vault
 // can be unloaded or expire independently.
 type Keyring struct {
@@ -109,6 +116,13 @@ type Keyring struct {
 	// OnEmpty, when set, runs before List returns an empty result. The agent
 	// uses it to offer unlocking a vault on demand.
 	OnEmpty func()
+
+	// Locked, when set, returns keys to list while their vault is locked.
+	// UnlockForSign runs when a client asks to sign with one of them; it reports
+	// whether the user unlocked the vault for this request, which then counts
+	// as the approval.
+	Locked        func() []LockedKey
+	UnlockForSign func(req SignRequest) bool
 }
 
 func NewKeyring(confirm Confirmer) *Keyring {
@@ -207,6 +221,57 @@ func (k *Keyring) Empty() bool {
 	return len(k.sources) == 0
 }
 
+// Extend keeps the keys of src loaded for ttl from now. It reports false when
+// src has no keys loaded (never loaded, unloaded, or expired).
+func (k *Keyring) Extend(src string, ttl time.Duration) bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	s, ok := k.sources[src]
+	if !ok {
+		return false
+	}
+	s.expiresAt = time.Now().Add(ttl)
+	return true
+}
+
+// Loaded reports whether src has keys loaded.
+func (k *Keyring) Loaded(src string) bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	_, ok := k.sources[src]
+	return ok
+}
+
+func (k *Keyring) find(pub ssh.PublicKey) (loadedKey, bool) {
+	want := pub.Marshal()
+	for _, lk := range k.snapshot() {
+		if bytes.Equal(lk.signer.PublicKey().Marshal(), want) {
+			return lk, true
+		}
+	}
+	return loadedKey{}, false
+}
+
+// lockedKeys returns the locked keys that are not also loaded.
+func (k *Keyring) lockedKeys(loaded []loadedKey) []LockedKey {
+	if k.Locked == nil {
+		return nil
+	}
+	seen := make(map[string]bool, len(loaded))
+	for _, lk := range loaded {
+		seen[string(lk.signer.PublicKey().Marshal())] = true
+	}
+	var out []LockedKey
+	for _, lk := range k.Locked() {
+		blob := string(lk.Key.Marshal())
+		if !seen[blob] {
+			seen[blob] = true
+			out = append(out, lk)
+		}
+	}
+	return out
+}
+
 // snapshot returns the loaded keys in a stable order.
 func (k *Keyring) snapshot() []loadedKey {
 	k.mu.Lock()
@@ -238,15 +303,20 @@ func (k *Keyring) List() ([]*agent.Key, error) {
 
 func (k *Keyring) list() ([]*agent.Key, error) {
 	keys := k.snapshot()
-	if len(keys) == 0 && k.OnEmpty != nil {
+	locked := k.lockedKeys(keys)
+	if len(keys) == 0 && len(locked) == 0 && k.OnEmpty != nil {
 		k.OnEmpty()
 		keys = k.snapshot()
+		locked = k.lockedKeys(keys)
 	}
 
-	out := make([]*agent.Key, 0, len(keys))
+	out := make([]*agent.Key, 0, len(keys)+len(locked))
 	for _, lk := range keys {
 		pub := lk.signer.PublicKey()
 		out = append(out, &agent.Key{Format: pub.Type(), Blob: pub.Marshal(), Comment: lk.name})
+	}
+	for _, lk := range locked {
+		out = append(out, &agent.Key{Format: lk.Key.Type(), Blob: lk.Key.Marshal(), Comment: lk.Name})
 	}
 	return out, nil
 }
@@ -262,22 +332,55 @@ func (k *Keyring) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Sign
 }
 
 func (k *Keyring) sign(key ssh.PublicKey, data []byte, flags agent.SignatureFlags, req SignRequest) (*ssh.Signature, error) {
-	want := key.Marshal()
-	for _, lk := range k.snapshot() {
-		pub := lk.signer.PublicKey()
-		if !bytes.Equal(pub.Marshal(), want) {
-			continue
+	lk, ok := k.find(key)
+	unlocked := false
+	if !ok {
+		name, locked := k.lockedName(key)
+		if !locked {
+			return nil, errKeyNotFound
 		}
-		if lk.confirm {
-			req.KeyName = lk.name
-			req.Fingerprint = ssh.FingerprintSHA256(pub)
-			if !k.approved(req, lk.grace, lk.max) {
-				return nil, ErrDenied
-			}
+		req.KeyName = name
+		req.Fingerprint = ssh.FingerprintSHA256(key)
+		unlocked = k.UnlockForSign != nil && k.UnlockForSign(req)
+		if lk, ok = k.find(key); !ok {
+			return nil, ErrDenied
 		}
-		return signWithFlags(lk.signer, data, flags)
 	}
-	return nil, errKeyNotFound
+	if lk.confirm {
+		req.KeyName = lk.name
+		req.Fingerprint = ssh.FingerprintSHA256(key)
+		if unlocked {
+			k.grant(req, lk.grace)
+		} else if !k.approved(req, lk.grace, lk.max) {
+			return nil, ErrDenied
+		}
+	}
+	return signWithFlags(lk.signer, data, flags)
+}
+
+func (k *Keyring) lockedName(key ssh.PublicKey) (string, bool) {
+	if k.Locked == nil {
+		return "", false
+	}
+	want := key.Marshal()
+	for _, lk := range k.Locked() {
+		if bytes.Equal(lk.Key.Marshal(), want) {
+			return lk.Name, true
+		}
+	}
+	return "", false
+}
+
+// grant records an approval the user gave outside the confirmer (typing the
+// master password for this very request).
+func (k *Keyring) grant(req SignRequest, grace time.Duration) {
+	if grace <= 0 || req.PeerName == "" {
+		return
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	now := time.Now()
+	k.approvals[approvalKey{fingerprint: req.Fingerprint, peer: req.PeerName}] = approval{granted: now, lastUsed: now}
 }
 
 // approved asks the confirmer, honouring a still-valid approval for the same

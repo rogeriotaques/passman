@@ -58,6 +58,17 @@
   triggering the prompt cannot widen a client's access; prompts back off
   exponentially after cancellations (10 s → 15 min) and can be disabled with
   `ssh-unlock-prompt off`
+- While the default vault is locked the agent lists the public keys from
+  `ssh-keys.pub` (written by the agent after each load, 0600, git-ignored;
+  public halves only). A signature with one of them opens the unlock dialog,
+  whose text names the requesting process and key; typing the password counts
+  as that peer's approval (starts its grace). Concurrent requests share one
+  dialog (`unlockMu`); a request that finds the vault unlocked by someone
+  else still goes through the normal Deny/Allow confirmation. Keys the vault
+  does not hold never trigger the dialog
+- The cache only reveals which public keys exist; a tampered cache can at
+  most make ssh offer a key the agent cannot sign with (sign looks up the
+  loaded private key after the unlock)
 - Dialog text is passed to `osascript` as an argument, never interpolated into
   the script (no AppleScript injection via key or process names)
 - `ssh add` reads at most 64 KiB and zeroes the file bytes and passphrase
@@ -127,7 +138,8 @@
 ## Git Sync
 
 - Only `vault.enc` (encrypted) and `config.json` are committed; `.gitignore`
-  excludes `*.lock` and `*.tmp`
+  excludes `*.lock`, `*.tmp` and `ssh-keys.pub` (`Sync` appends missing rules
+  to repos created by older versions)
 - Vault commits are never GPG-signed (`-c commit.gpgsign=false`), so background
   sync cannot hang on a passphrase prompt; `GIT_TERMINAL_PROMPT=0`
 - Branch is always `main`; `Sync` pushes first and only pulls (rebase) when
