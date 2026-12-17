@@ -35,6 +35,7 @@ var agentCmd = &cobra.Command{
 				},
 				UnlockVault:    agentSSHVault,
 				PromptPassword: ui.Secret,
+				PublicKeyDir:   app.SSHPublicKeyDir,
 			})
 		}
 		stopOnSignal(srv)

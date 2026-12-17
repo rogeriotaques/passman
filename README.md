@@ -55,8 +55,8 @@ passman vault sync [--vault vault-name]
 passman vault passwd [--vault vault-name]
 
 # Use the vault as an SSH agent
-passman ssh add <private-key-file> [--name NAME]
-passman ssh list
+passman ssh add <private-key-file> [--name NAME]   # prints the IdentityFile line for ~/.ssh/config
+passman ssh list                                   # keys + their IdentityFile
 eval "$(passman ssh env)"      # SSH_AUTH_SOCK + SSH_ASKPASS, put it in your shell rc
 
 # Unlock a vault ahead of scripts (caches the master password in the agent)
@@ -73,6 +73,38 @@ passman upgrade
 ```
 
 Vaults are stored as `~/.passman/vaults/<name>/vault.enc`.
+
+## SSH keys
+
+Passman can replace `ssh-agent` (or 1Password's agent): private keys live in the
+vault, and ssh only ever gets signatures.
+
+```bash
+passman ssh add ~/.ssh/id_ed25519
+eval "$(passman ssh env)"      # once in ~/.zshrc or ~/.bashrc
+```
+
+ssh still needs a public key file to know which key to use for a host. Passman
+keeps one for every key of the default vault in `~/.passman/ssh/` and keeps them
+in sync with the vault (added, updated, and removed with the keys), so point
+`~/.ssh/config` there and delete the copies in `~/.ssh`:
+
+```sshconfig
+Host github.com
+  IdentityFile ~/.passman/ssh/id_ed25519.pub
+
+Host *
+  IdentitiesOnly yes
+```
+
+`passman ssh add` and `passman ssh list` print the exact `IdentityFile` line for
+each key (`ssh/id_ed25519` → `id_ed25519.pub`, `ssh/aws.pem` → `aws.pub`).
+
+When the vault is locked, ssh still sees your keys; the first signature opens a
+password dialog that names the program and the key. Typing the master password
+unlocks the vault and approves that signature. Cancel it and ssh reports
+`agent refused operation`. See [docs/DOCS.md](docs/DOCS.md#ssh-agent) for
+timeouts, approvals, and the full rules.
 
 ## Install
 
@@ -104,6 +136,8 @@ mv passman /usr/local/bin/
 - Case-insensitive entry lookup
 - Session caching via background agent
 - SSH agent — keys live in the vault, ssh gets signatures only, each approved by a dialog
+- SSH public key files kept in sync with the vault (`~/.passman/ssh/*.pub`), ready for `IdentityFile`
+- Locked vault still lists its SSH keys; the first signature asks to unlock
 - SSH_ASKPASS helper — answers key passphrase prompts from the vault
 - Self-upgrading from signed GitHub releases via `passman upgrade`
 - Single binary, no external dependencies at runtime

@@ -22,7 +22,10 @@ var sshAddCmd = &cobra.Command{
 	Short: "Import a private key into the vault",
 	Long: `Read an SSH private key file, remove its passphrase if it has one, and store
 it in the vault so the agent can serve it. The entry is named ` + sshKeyPrefix + `<file name>
-unless --name is given. The file itself is left untouched.`,
+unless --name is given. The file itself is left untouched.
+
+For the default vault, the key's public key file is written to ~/.passman/ssh/
+and the IdentityFile line for ~/.ssh/config is printed.`,
 	Example: `  passman ssh add ~/.ssh/id_ed25519
   passman ssh add ~/.ssh/aws.pem --name ssh/aws-prod`,
 	Args: cobra.ExactArgs(1),
@@ -67,6 +70,10 @@ unless --name is given. The file itself is left untouched.`,
 		pub := signer.PublicKey()
 		fmt.Fprintf(app.Out, "Added %s\n", describeKey(name, pub))
 		fmt.Fprintf(app.Out, "Public key: %s", ssh.MarshalAuthorizedKey(pub))
+		if path, ok := app.identityFiles(v)[name]; ok {
+			fmt.Fprintf(app.Out, "Public key file: %s\n", path)
+			fmt.Fprintf(app.Out, "Use it in ~/.ssh/config so ssh picks this key:\n  IdentityFile %s\n", path)
+		}
 		fmt.Fprintln(app.Out, "The agent serves this key once the vault is unlocked. Keep a backup of the file before deleting it.")
 		return nil
 	},

@@ -30,6 +30,7 @@ func setupTestApp(t *testing.T, input string) (*bytes.Buffer, *bytes.Buffer, *cl
 	app.SocketPath = ""
 	app.SSHSocketPath = ""
 	app.SSHUnlockVault = ""
+	app.SSHPublicKeyDir = ""
 	app.AskpassPath = filepath.Join(dir, "askpass")
 	app.Out = out
 	app.ErrOut = errOut

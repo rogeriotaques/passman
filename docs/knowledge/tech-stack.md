@@ -54,7 +54,7 @@ tools/release/       → `keygen` / `sign` / `verify` helper used by the release
 
 - Vault files: `~/.passman/vaults/<name>/vault.enc`
 - Config files: `~/.passman/vaults/<name>/config.json`
-- SSH public key cache: `~/.passman/vaults/<name>/ssh-keys.pub` (authorized_keys format, written by the agent, not synced)
+- SSH public key files: `~/.passman/ssh/<name>.pub`, one per key of the default vault (authorized_keys format, comment `passman:<entry>`, usable as `IdentityFile`)
 - Agent socket: `~/.passman/agent.sock`
 - SSH agent socket: `~/.passman/ssh-agent.sock`
 - SSH_ASKPASS helper: `~/.passman/askpass`

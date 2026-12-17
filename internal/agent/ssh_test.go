@@ -372,10 +372,13 @@ func publicKeyOf(t *testing.T, pemKey string) ssh.PublicKey {
 }
 
 // lockedSSHServer starts an agent that unlocks vaultPath on demand, unlocks
-// it once so the public key cache exists, then locks it again.
+// it once so the public key files exist, then locks it again.
 func lockedSSHServer(t *testing.T, vaultPath string, cfg SSHConfig) (*Server, string) {
 	t.Helper()
 	cfg.UnlockVault = vaultPath
+	if cfg.PublicKeyDir == "" {
+		cfg.PublicKeyDir = filepath.Join(t.TempDir(), "ssh")
+	}
 	srv, client, sshSock := startSSHServer(t, cfg)
 	if err := client.Store(vaultPath, []byte("pw"), time.Minute); err != nil {
 		t.Fatal(err)
@@ -386,31 +389,47 @@ func lockedSSHServer(t *testing.T, vaultPath string, cfg SSHConfig) (*Server, st
 	return srv, sshSock
 }
 
-func TestServer_StoreWritesPublicKeyCache(t *testing.T) {
+func TestServer_StoreWritesPublicKeyFiles(t *testing.T) {
 	key := testKeyPEM(t)
 	vaultPath := writeTestVault(t, "pw", vault.Entry{Name: "ssh/id", Value: key}, vault.Entry{Name: "token", Value: "x"})
-	_, client, _ := startSSHServer(t, SSHConfig{})
+	dir := filepath.Join(t.TempDir(), "ssh")
+	_, client, _ := startSSHServer(t, SSHConfig{UnlockVault: vaultPath, PublicKeyDir: dir})
 
 	_ = client.Store(vaultPath, []byte("pw"), time.Minute)
-	keys := sshagent.ReadPublicKeys(sshagent.PublicKeysPath(vaultPath))
+	keys := sshagent.ReadPublicKeys(dir)
 	if len(keys) != 1 || keys[0].Name != "ssh/id" || !bytes.Equal(keys[0].Key.Marshal(), publicKeyOf(t, key).Marshal()) {
-		t.Fatalf("expected the vault's public key in the cache, got %+v", keys)
+		t.Fatalf("expected the vault's public key file, got %+v", keys)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "id.pub")); err != nil {
+		t.Errorf("expected id.pub: %v", err)
 	}
 }
 
-func TestServer_ListsCachedKeysWhileLockedWithoutPrompting(t *testing.T) {
+func TestServer_OnlyTheOnDemandVaultWritesPublicKeyFiles(t *testing.T) {
+	defaultVault := writeTestVault(t, "pw", vault.Entry{Name: "ssh/id", Value: testKeyPEM(t)})
+	otherVault := writeTestVault(t, "pw", vault.Entry{Name: "ssh/work", Value: testKeyPEM(t)})
+	dir := filepath.Join(t.TempDir(), "ssh")
+	_, client, _ := startSSHServer(t, SSHConfig{UnlockVault: defaultVault, PublicKeyDir: dir})
+
+	_ = client.Store(otherVault, []byte("pw"), time.Minute)
+	if keys := sshagent.ReadPublicKeys(dir); len(keys) != 0 {
+		t.Errorf("another vault must not write public key files, got %+v", keys)
+	}
+}
+
+func TestServer_ListsKeysWhileLockedWithoutPrompting(t *testing.T) {
 	key := testKeyPEM(t)
 	vaultPath := writeTestVault(t, "pw", vault.Entry{Name: "ssh/id", Value: key})
 	_, sshSock := lockedSSHServer(t, vaultPath, SSHConfig{
 		PromptPassword: func(string) ([]byte, error) {
-			t.Fatal("listing keys must not prompt when they are cached")
+			t.Fatal("listing keys must not prompt when their public key files exist")
 			return nil, nil
 		},
 	})
 
 	keys := sshKeys(t, sshSock)
 	if len(keys) != 1 || keys[0].Comment != "ssh/id" {
-		t.Fatalf("expected the cached key while locked, got %+v", keys)
+		t.Fatalf("expected the key from its public key file while locked, got %+v", keys)
 	}
 }
 
@@ -473,7 +492,7 @@ func TestServer_SignWhileLockedCancelled(t *testing.T) {
 		t.Error("keys must stay unloaded")
 	}
 	if keys := sshKeys(t, sshSock); len(keys) != 1 {
-		t.Errorf("the cached key must still be listed, got %d", len(keys))
+		t.Errorf("the key must still be listed from its public key file, got %d", len(keys))
 	}
 }
 
@@ -508,9 +527,10 @@ func TestServer_ConcurrentSignsWhileLockedShareOnePrompt(t *testing.T) {
 	}
 }
 
-func TestServer_SSHTimeoutZeroRemovesPublicKeyCache(t *testing.T) {
+func TestServer_SSHTimeoutZeroRemovesPublicKeyFiles(t *testing.T) {
 	vaultPath := writeTestVault(t, "pw", vault.Entry{Name: "ssh/id", Value: testKeyPEM(t)})
-	_, client, sshSock := startSSHServer(t, SSHConfig{UnlockVault: vaultPath})
+	dir := filepath.Join(t.TempDir(), "ssh")
+	_, client, sshSock := startSSHServer(t, SSHConfig{UnlockVault: vaultPath, PublicKeyDir: dir})
 	_ = client.Store(vaultPath, []byte("pw"), time.Minute)
 
 	cfg := &psync.Config{}
@@ -520,8 +540,8 @@ func TestServer_SSHTimeoutZeroRemovesPublicKeyCache(t *testing.T) {
 	}
 	_ = client.Store(vaultPath, []byte("pw"), time.Minute)
 
-	if _, err := os.Stat(sshagent.PublicKeysPath(vaultPath)); !os.IsNotExist(err) {
-		t.Error("ssh-timeout 0 must remove the public key cache")
+	if keys := sshagent.ReadPublicKeys(dir); len(keys) != 0 {
+		t.Error("ssh-timeout 0 must remove the public key files")
 	}
 	if keys := sshKeys(t, sshSock); len(keys) != 0 {
 		t.Errorf("expected no keys, got %d", len(keys))

@@ -19,8 +19,8 @@ specific vault (default: "default").
 | `vault sync` | `cmd/sync.go` | Git sync (commit + pull + push) |
 | `vault passwd` | `cmd/passwd.go` | Change master password |
 | `vault destroy` | `cmd/destroy.go` | Permanently delete a vault or all vaults |
-| `ssh add` | `cmd/ssh_add.go` | Import a private key file into the vault (strips its passphrase) |
-| `ssh list` | `cmd/ssh_list.go` | List vault keys with type and fingerprint |
+| `ssh add` | `cmd/ssh_add.go` | Import a private key file into the vault (strips its passphrase), print its `IdentityFile` |
+| `ssh list` | `cmd/ssh_list.go` | List vault keys with type, fingerprint and `IdentityFile`; restores public key files |
 | `ssh env` | `cmd/ssh_env.go` | Print SSH_AUTH_SOCK/SSH_ASKPASS exports, write `~/.passman/askpass` |
 | `ssh askpass` | `cmd/ssh_askpass.go` | SSH_ASKPASS implementation (vault lookup, terminal, or dialog) |
 | `generate` | `cmd/generate.go` | Generate a random password |
@@ -41,6 +41,7 @@ the hidden `_agent` daemon stays a root command. `_agent --ssh-socket <path>
 - `toEnvVar()` — convert entry name to SCREAMING_SNAKE_CASE
 - `shellEscape()` — escape single quotes for shell safety
 - `sshKeyEntries()` / `describeKey()` — find private keys in a vault, format `name type fingerprint`
+- `app.writePublicKeys()` / `app.identityFiles()` — write `~/.passman/ssh/*.pub` for the default vault (also called from `saveAndSync`), map entries to `~`-shortened `IdentityFile` paths (`sshagent.WritePublicKeys`, `PublicKeyFileName`)
 - `readPassword()` — terminal, then dialog (`app.GUIPassword`), then stdin line
 - `attachTTY()` — askpass reopens `app.TTYPath` so prompts reach the terminal when stdin is redirected
 - `newProgress()` — animated step indicator (`cmd/spinner.go`, used by `upgrade`): spinner → `✓`/`✗`, dim `│` between steps, plain output without a terminal
@@ -67,7 +68,7 @@ Simple key-value. Name is case-insensitive for lookup. Value is the secret.
 | `ssh-confirm` | `on`/`off` | `on` | Dialog approval before SSH signatures |
 | `ssh-confirm-grace` | seconds | `60` | Approval reuse window per (program, key); 0 asks every time |
 | `ssh-confirm-max` | minutes | `60` | Hard cap for an approval the grace keeps extending; 0 disables sliding |
-| `ssh-unlock-prompt` | `on`/`off` | `on` | Agent may ask to unlock the vault when ssh finds no keys |
+| `ssh-unlock-prompt` | `on`/`off` | `on` | Agent may ask to unlock the vault when ssh needs one of its keys while locked |
 
 ## Entry naming for SSH
 
@@ -75,3 +76,6 @@ Simple key-value. Name is case-insensitive for lookup. Value is the secret.
   value parses as an unencrypted private key is served, whatever its name)
 - `ssh/passphrase/<key file name>` — passphrase answered by `ssh askpass` for a
   file-based key
+- Public key file: entry name minus `ssh/` and `.pem`, other characters than
+  `[A-Za-z0-9._-]` → `-`, plus `.pub` (`ssh/wovn-west.pem` →
+  `~/.passman/ssh/wovn-west.pub`); first entry by name wins a collision

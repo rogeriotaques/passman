@@ -14,46 +14,15 @@ var ErrNotARepo = errors.New("not a git repository")
 // branch is fixed so Sync does not depend on the user's init.defaultBranch.
 const branch = "main"
 
-// ignoreRules keeps the advisory lock, atomic-write temp files, and the SSH
-// public key cache out of the repository; only the encrypted vault and its
-// config belong there.
-var ignoreRules = []string{"*.lock", "*.tmp", "ssh-keys.pub"}
+// ignoreRules keeps the advisory lock and atomic-write temp files out of the
+// repository; only the encrypted vault and its config belong there.
+const ignoreRules = "*.lock\n*.tmp\n"
 
 func Init(dir string) error {
 	if err := gitCmd(dir, "init", "-b", branch).Run(); err != nil {
 		return err
 	}
-	return ensureIgnoreRules(dir)
-}
-
-// ensureIgnoreRules appends the rules missing from .gitignore, so repos
-// created by older versions pick up new ones.
-func ensureIgnoreRules(dir string) error {
-	path := filepath.Join(dir, ".gitignore")
-	data, err := os.ReadFile(path)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	have := make(map[string]bool)
-	for _, line := range strings.Split(string(data), "\n") {
-		have[strings.TrimSpace(line)] = true
-	}
-	content := string(data)
-	changed := false
-	for _, rule := range ignoreRules {
-		if have[rule] {
-			continue
-		}
-		if content != "" && !strings.HasSuffix(content, "\n") {
-			content += "\n"
-		}
-		content += rule + "\n"
-		changed = true
-	}
-	if !changed {
-		return nil
-	}
-	return os.WriteFile(path, []byte(content), 0600)
+	return os.WriteFile(filepath.Join(dir, ".gitignore"), []byte(ignoreRules), 0600)
 }
 
 func IsRepo(dir string) bool {
@@ -86,9 +55,6 @@ func Sync(dir string) error {
 		return ErrNotARepo
 	}
 
-	if err := ensureIgnoreRules(dir); err != nil {
-		return fmt.Errorf("update .gitignore: %w", err)
-	}
 	if err := gitCmd(dir, "add", "-A").Run(); err != nil {
 		return fmt.Errorf("git add: %w", err)
 	}

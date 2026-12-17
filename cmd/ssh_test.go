@@ -569,3 +569,92 @@ func TestSSHEnv_AgentStartFailureIsOnlyAWarning(t *testing.T) {
 		t.Errorf("expected a warning on stderr, got %q", errOut.String())
 	}
 }
+
+// --- public key files ---
+
+// usePublicKeyDir makes the test vault the on-demand vault, with its public
+// key files under a fake home so paths print with ~.
+func usePublicKeyDir(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	app.SSHUnlockVault = app.VaultPath
+	app.SSHPublicKeyDir = filepath.Join(home, ".passman", "ssh")
+	return app.SSHPublicKeyDir
+}
+
+func TestSSHAdd_WritesPublicKeyFileAndShowsIdentityFile(t *testing.T) {
+	initVault(t)
+	dir := usePublicKeyDir(t)
+	keyPath, pub := ed25519KeyFile(t, "id_ed25519", "")
+	out, _, _ := setupOutput(t, "masterpass\n")
+
+	if err := runCmd("ssh", "add", keyPath); err != nil {
+		t.Fatalf("ssh add: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "id_ed25519.pub"))
+	if err != nil {
+		t.Fatalf("public key file not written: %v", err)
+	}
+	filePub, _, _, _, err := ssh.ParseAuthorizedKey(data)
+	if err != nil || string(filePub.Marshal()) != string(pub.Marshal()) {
+		t.Errorf("public key file does not hold the key: %s", data)
+	}
+	if !strings.Contains(out.String(), "IdentityFile ~/.passman/ssh/id_ed25519.pub") {
+		t.Errorf("expected the IdentityFile line: %s", out.String())
+	}
+}
+
+func TestSSHList_ShowsIdentityFile(t *testing.T) {
+	initVault(t)
+	dir := usePublicKeyDir(t)
+	keyPath, _ := ed25519KeyFile(t, "wovn-west.pem", "")
+	setupOutput(t, "masterpass\n")
+	_ = runCmd("ssh", "add", keyPath)
+	_ = os.RemoveAll(dir)
+
+	out, _, _ := setupOutput(t, "masterpass\n")
+	if err := runCmd("ssh", "list"); err != nil {
+		t.Fatalf("ssh list: %v", err)
+	}
+	if !strings.Contains(out.String(), "ssh/wovn-west.pem") || !strings.Contains(out.String(), "  IdentityFile ~/.passman/ssh/wovn-west.pub") {
+		t.Errorf("expected the key and its IdentityFile: %s", out.String())
+	}
+	if _, err := os.Stat(filepath.Join(dir, "wovn-west.pub")); err != nil {
+		t.Errorf("ssh list must restore missing public key files: %v", err)
+	}
+}
+
+func TestSecretRemove_DeletesPublicKeyFile(t *testing.T) {
+	initVault(t)
+	dir := usePublicKeyDir(t)
+	keyPath, _ := ed25519KeyFile(t, "id_ed25519", "")
+	setupOutput(t, "masterpass\n")
+	_ = runCmd("ssh", "add", keyPath)
+
+	setupOutput(t, "masterpass\n")
+	if err := runCmd("secret", "remove", "ssh/id_ed25519"); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "id_ed25519.pub")); !os.IsNotExist(err) {
+		t.Error("removing the key must delete its public key file")
+	}
+}
+
+func TestSSHAdd_OtherVaultWritesNoPublicKeyFile(t *testing.T) {
+	initVault(t)
+	dir := usePublicKeyDir(t)
+	app.SSHUnlockVault = filepath.Join(t.TempDir(), "default", "vault.enc")
+	keyPath, _ := ed25519KeyFile(t, "id_ed25519", "")
+	out, _, _ := setupOutput(t, "masterpass\n")
+
+	if err := runCmd("ssh", "add", keyPath); err != nil {
+		t.Fatalf("ssh add: %v", err)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Error("only the default vault writes public key files")
+	}
+	if strings.Contains(out.String(), "IdentityFile") {
+		t.Errorf("no IdentityFile hint for other vaults: %s", out.String())
+	}
+}

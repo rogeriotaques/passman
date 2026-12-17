@@ -179,31 +179,6 @@ func TestInit_IgnoresLockAndTempFiles(t *testing.T) {
 	}
 }
 
-func TestSync_AddsMissingIgnoreRulesToOlderRepos(t *testing.T) {
-	requireGit(t)
-	dir := setupGitDir(t)
-	_ = Init(dir)
-	// .gitignore as written by versions before the SSH public key cache.
-	_ = os.WriteFile(filepath.Join(dir, ".gitignore"), []byte("*.lock\n*.tmp"), 0600)
-	_ = os.WriteFile(filepath.Join(dir, "ssh-keys.pub"), []byte("ssh-ed25519 AAAA ssh/id\n"), 0600)
-
-	if err := Sync(dir); err != nil {
-		t.Fatal(err)
-	}
-	if files := gitOutput(t, dir, "ls-files"); strings.Contains(files, "ssh-keys.pub") {
-		t.Errorf("the public key cache must not be committed, got:\n%s", files)
-	}
-	data, _ := os.ReadFile(filepath.Join(dir, ".gitignore"))
-	if string(data) != "*.lock\n*.tmp\nssh-keys.pub\n" {
-		t.Errorf("unexpected .gitignore:\n%q", data)
-	}
-
-	_ = Sync(dir)
-	if again, _ := os.ReadFile(filepath.Join(dir, ".gitignore")); string(again) != string(data) {
-		t.Errorf("rules must not be appended twice:\n%q", again)
-	}
-}
-
 func TestSync_CommitsAreNotSigned(t *testing.T) {
 	requireGit(t)
 	// A signing setup that would fail loudly if honoured.
