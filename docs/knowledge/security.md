@@ -102,6 +102,11 @@
   signature 1 KiB, binary 200 MiB); the binary is written to a temp file in
   the destination directory and renamed atomically, so a failed or rejected
   upgrade leaves the old binary intact
+- A running agent is restarted from the new binary after an upgrade, and any
+  vault command replaces an agent older than itself, so fixes in the agent
+  (it holds the SSH keys) take effect without a reboot. The agent is stopped
+  with SIGTERM, which zeroes its secrets; its pid comes from the kernel (peer
+  credentials of the 0600 socket), not from the agent's reply
 - Workflow actions are pinned to commit SHAs and checkout does not persist
   credentials
 - Key rotation: the next release must still be signed with the old key, since

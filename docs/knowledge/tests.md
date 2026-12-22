@@ -33,6 +33,8 @@ go test ./cmd/ -run TestAdd_And_Get -v
 - `testSocketPath(t)` — create a temp Unix socket path
 - `startTestAgent(t, sock)` — start a test agent server
 - `stubEnsureAgent(t, fn)` — replace the agent spawner so tests can assert it is not called
+- `stubRestartAgent(t, fn)` (`upgrade_test.go`) — replace the post-upgrade agent restart
+- `internal/agent/client_test.go`: `stubStopProcess(t, srv)` (Shutdown stops the in-process test server instead of sending SIGTERM; the real `stopProcess` refuses to signal the test process) and `stubSpawnAgent(t, fn)` (a test binary must never re-execute itself as `_agent`)
 - `setupTestApp` sets `app.AutoStartAgent = false`; real commands keep it `true`
 - `setupTestApp` installs a `prompt.Mock` and points `app.TTYPath` at `/dev/null`, so no dialog or terminal is ever touched by tests
 - `cmd/ssh_test.go`: `initVault(t)`, `setupOutput(t, input)` for follow-up commands on the same vault, key file generators (`ed25519KeyFile`, `rsaKeyFile`)

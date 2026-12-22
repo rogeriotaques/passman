@@ -11,23 +11,25 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// peerProcess identifies the process on the other end of a Unix socket.
-func peerProcess(conn net.Conn) (pid int, name string) {
+// PeerPID returns the pid of the process on the other end of a Unix socket,
+// or 0 when it is unknown.
+func PeerPID(conn net.Conn) int {
 	unixConn, ok := conn.(*net.UnixConn)
 	if !ok {
-		return 0, ""
+		return 0
 	}
 	raw, err := unixConn.SyscallConn()
 	if err != nil {
-		return 0, ""
+		return 0
 	}
+	var pid int
 	raw.Control(func(fd uintptr) {
 		pid, err = unix.GetsockoptInt(int(fd), unix.SOL_LOCAL, unix.LOCAL_PEERPID)
 	})
 	if err != nil || pid <= 0 {
-		return 0, ""
+		return 0
 	}
-	return pid, processName(pid)
+	return pid
 }
 
 func processName(pid int) string {

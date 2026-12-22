@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -430,5 +431,82 @@ func TestProgress_FailClearsSpinnerLine(t *testing.T) {
 	output := out.String()
 	if !strings.Contains(output, "✗ Working...\n") {
 		t.Errorf("expected failed step, got: %q", output)
+	}
+}
+
+func stubRestartAgent(t *testing.T, fn func(sock, sshSock, sshVault string) error) {
+	t.Helper()
+	orig := restartAgent
+	restartAgent = fn
+	t.Cleanup(func() { restartAgent = orig })
+}
+
+func TestUpgrade_RestartsRunningAgent(t *testing.T) {
+	newSignedRelease(t, "0.10.0", []byte("new binary"))
+	setUpgradeVersion(t, "0.9.0")
+	fakeInstalledBinary(t)
+	out, errOut, _ := setupTestApp(t, "")
+	app.SocketPath = testSocketPath(t)
+	app.SSHSocketPath = app.SocketPath + ".ssh"
+	app.SSHUnlockVault = "/vaults/default/vault.enc"
+	app.AutoStartAgent = true
+	srv := startTestAgent(t, app.SocketPath)
+	defer srv.Stop()
+
+	var got []string
+	stubRestartAgent(t, func(sock, sshSock, sshVault string) error {
+		got = []string{sock, sshSock, sshVault}
+		return nil
+	})
+
+	if err := runUpgrade(nil, nil); err != nil {
+		t.Fatalf("unexpected error: %v\nstderr: %s", err, errOut.String())
+	}
+	want := []string{app.SocketPath, app.SSHSocketPath, app.SSHUnlockVault}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("restart got %v, want %v", got, want)
+	}
+	if !strings.Contains(out.String(), "Restarting the passman agent") {
+		t.Errorf("expected the restart step, got: %s", out.String())
+	}
+}
+
+func TestUpgrade_NoAgentRunningNothingToRestart(t *testing.T) {
+	newSignedRelease(t, "0.10.0", []byte("new binary"))
+	setUpgradeVersion(t, "0.9.0")
+	fakeInstalledBinary(t)
+	out, _, _ := setupTestApp(t, "")
+	app.SocketPath = testSocketPath(t)
+	app.AutoStartAgent = true
+	stubRestartAgent(t, func(string, string, string) error {
+		t.Error("no agent runs, nothing to restart")
+		return nil
+	})
+
+	if err := runUpgrade(nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), "Restarting") {
+		t.Errorf("unexpected restart step: %s", out.String())
+	}
+}
+
+func TestUpgrade_AgentRestartFailureIsReported(t *testing.T) {
+	newSignedRelease(t, "0.10.0", []byte("new binary"))
+	setUpgradeVersion(t, "0.9.0")
+	dest := fakeInstalledBinary(t)
+	setupTestApp(t, "")
+	app.SocketPath = testSocketPath(t)
+	app.AutoStartAgent = true
+	srv := startTestAgent(t, app.SocketPath)
+	defer srv.Stop()
+	stubRestartAgent(t, func(string, string, string) error { return errors.New("boom") })
+
+	err := runUpgrade(nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "boom") || !strings.Contains(err.Error(), "upgraded") {
+		t.Fatalf("expected the restart failure, got %v", err)
+	}
+	if data, _ := os.ReadFile(dest); string(data) != "new binary" {
+		t.Error("the binary is still upgraded")
 	}
 }

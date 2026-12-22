@@ -696,3 +696,48 @@ func TestServer_NoUnlockDialogForMissingVault(t *testing.T) {
 		t.Errorf("expected no keys, got %d", len(keys))
 	}
 }
+
+// The user's report: once ssh-timeout passed, the unlock dialog took the
+// password but loaded nothing, because the vault was remembered as loaded.
+// ssh then fell back to its IdentityFile and failed.
+func TestServer_SSHOnDemandUnlockAfterKeysExpired(t *testing.T) {
+	vaultPath := writeTestVault(t, "pw", vault.Entry{Name: "ssh/id", Value: testKeyPEM(t)})
+	prompts := 0
+	srv, client, sshSock := startSSHServer(t, SSHConfig{
+		UnlockVault: vaultPath,
+		PromptPassword: func(string) ([]byte, error) {
+			prompts++
+			return []byte("pw"), nil
+		},
+	})
+	_ = client.Store(vaultPath, []byte("pw"), time.Minute)
+	os.Remove(sshagent.PublicKeysPath(vaultPath))
+	srv.keyring.Expire(time.Now().Add(24 * time.Hour))
+
+	if keys := sshKeys(t, sshSock); len(keys) != 1 || prompts != 1 {
+		t.Errorf("the unlock dialog must load the expired keys again, got %d keys, %d prompts", len(keys), prompts)
+	}
+}
+
+func TestServer_SignWhileLockedAfterKeysExpired(t *testing.T) {
+	key := testKeyPEM(t)
+	vaultPath := writeTestVault(t, "pw", vault.Entry{Name: "ssh/id", Value: key})
+	prompts := 0
+	srv, client, sshSock := startSSHServer(t, SSHConfig{
+		UnlockVault: vaultPath,
+		VaultsDir:   filepath.Dir(filepath.Dir(vaultPath)),
+		PromptPassword: func(string) ([]byte, error) {
+			prompts++
+			return []byte("pw"), nil
+		},
+	})
+	_ = client.Store(vaultPath, []byte("pw"), time.Minute)
+	srv.keyring.Expire(time.Now().Add(24 * time.Hour))
+
+	if err := sshSign(t, sshSock, publicKeyOf(t, key)); err != nil {
+		t.Fatalf("sign after unlocking expired keys: %v", err)
+	}
+	if prompts != 1 {
+		t.Errorf("expected one unlock dialog, got %d", prompts)
+	}
+}

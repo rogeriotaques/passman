@@ -26,6 +26,7 @@ var agentCmd = &cobra.Command{
 			sock = app.SocketPath
 		}
 		srv := agent.NewServer(sock)
+		srv.Version = version
 		if agentSSHSocketPath != "" {
 			ui := app.Prompter
 			// --ssh-vault is <vaults dir>/<name>/vault.enc; its siblings are

@@ -74,6 +74,9 @@ type vaultStamp struct {
 }
 
 type Server struct {
+	// Version is reported to clients so they can replace an outdated agent.
+	Version string
+
 	mu         sync.Mutex
 	entries    map[string]*cacheEntry
 	socketPath string
@@ -186,7 +189,7 @@ func (s *Server) handleConn(conn net.Conn) {
 	var resp *Response
 	switch req.Op {
 	case OpPing:
-		resp = &Response{OK: true}
+		resp = &Response{OK: true, Version: s.Version}
 	case OpStore:
 		resp = s.handleStore(&req)
 	case OpRetrieve:

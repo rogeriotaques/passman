@@ -35,6 +35,9 @@ type Response struct {
 	OK       bool   `json:"ok"`
 	Password []byte `json:"password,omitempty"`
 	Error    string `json:"error,omitempty"`
+	// Version is the agent's passman version, sent in reply to a ping.
+	// Agents older than 0.9.1 leave it empty.
+	Version string `json:"version,omitempty"`
 }
 
 func DefaultSocketPath() string {

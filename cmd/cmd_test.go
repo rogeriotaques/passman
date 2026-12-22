@@ -1597,3 +1597,47 @@ func startTestAgent(t *testing.T, sock string) *agent.Server {
 	}
 	return srv
 }
+
+func TestAgentOutdated(t *testing.T) {
+	setUpgradeVersion(t, "0.9.1")
+	for running, want := range map[string]bool{
+		"":           true,  // predates version reporting
+		"0.9.0":      true,  // older release
+		"0.9.1":      false, // same
+		"0.10.0":     false, // newer: another installed binary, leave it
+		"dev":        false,
+		"0.9.1-rc.1": true,
+	} {
+		if got := agentOutdated(running); got != want {
+			t.Errorf("agentOutdated(%q) = %v, want %v", running, got, want)
+		}
+	}
+
+	setUpgradeVersion(t, "dev")
+	if agentOutdated("0.9.0") {
+		t.Error("a dev build must not replace a release agent")
+	}
+}
+
+// A vault command must check the running agent even when it accepts the
+// password, so an agent left over from an older passman gets replaced.
+func TestStoreInAgent_ChecksRunningAgent(t *testing.T) {
+	setupTestApp(t, "")
+	app.SocketPath = testSocketPath(t)
+	app.AutoStartAgent = true
+	srv := startTestAgent(t, app.SocketPath)
+	defer srv.Stop()
+
+	calls := 0
+	stubEnsureAgent(t, func(string, string, string) error {
+		calls++
+		return nil
+	})
+
+	if err := storeInAgent([]byte("secret")); err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	if calls != 1 {
+		t.Errorf("expected the running agent to be checked once, got %d", calls)
+	}
+}

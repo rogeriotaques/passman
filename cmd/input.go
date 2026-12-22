@@ -18,8 +18,25 @@ import (
 
 var inputReader *bufio.Reader
 
-// ensureAgent is a seam so tests can assert that no process is spawned.
-var ensureAgent = agent.EnsureAgent
+// ensureAgent is a seam so tests can assert that no process is spawned. It
+// also replaces an agent left running by an older passman.
+var ensureAgent = func(sock, sshSock, sshVault string) error {
+	return agent.EnsureAgent(sock, sshSock, sshVault, agentOutdated)
+}
+
+// agentOutdated reports whether a running agent of version running should be
+// replaced by this binary: it predates version reporting (empty) or is an
+// older release. A newer agent, or a dev build on either side, is left alone
+// so two installed binaries do not keep restarting each other.
+func agentOutdated(running string) bool {
+	if running == "" {
+		return true
+	}
+	if validateVersion(running) != nil || validateVersion(version) != nil {
+		return false
+	}
+	return compareVersions(running, version) < 0
+}
 
 func getInputReader() *bufio.Reader {
 	if inputReader == nil {
@@ -126,13 +143,12 @@ func storeInAgent(pw []byte) error {
 	if ttl <= 0 {
 		return errSessionCacheOff
 	}
-	client := agent.NewClient(app.SocketPath)
-	err := client.Store(app.VaultPath, pw, ttl)
-	if err == nil || !app.AutoStartAgent {
-		return err
-	}
-	if err := ensureAgent(app.SocketPath, app.SSHSocketPath, app.SSHUnlockVault); err != nil {
-		return fmt.Errorf("start agent: %w", err)
+	// Starting with ensureAgent (rather than only after a failed Store) also
+	// replaces an outdated agent, so `passman unlock` fixes a stale one.
+	if app.AutoStartAgent {
+		if err := ensureAgent(app.SocketPath, app.SSHSocketPath, app.SSHUnlockVault); err != nil {
+			return fmt.Errorf("start agent: %w", err)
+		}
 	}
 	return agent.NewClient(app.SocketPath).Store(app.VaultPath, pw, ttl)
 }

@@ -35,6 +35,14 @@ the hidden `_agent` daemon stays a root command. `_agent --ssh-socket <path>
 vaults dir it scans for locked vaults is derived from `--ssh-vault`
 (`<vaults dir>/<name>/vault.enc`).
 
+The ping reply carries the agent's version (`Server.Version`, set from
+`version` in `cmd/agent.go`). `ensureAgent` (`cmd/input.go`) passes
+`agentOutdated` to `agent.EnsureAgent`, which stops an outdated agent
+(`Client.Shutdown`: SIGTERM to the pid from the socket's peer credentials,
+which works for every agent version) and starts a new one. `storeInAgent`
+calls `ensureAgent` before every store, so any vault command replaces a stale
+agent; `upgrade` restarts a running agent unconditionally (`restartAgent`).
+
 ## DRY Helpers
 
 - `app.loadVault()` — unlock vault + load entries (used by get/list/add/remove/export/import)

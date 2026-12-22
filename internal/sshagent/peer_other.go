@@ -4,7 +4,11 @@ package sshagent
 
 import "net"
 
-// peerProcess has no portable implementation; callers treat pid 0 as unknown.
-func peerProcess(net.Conn) (pid int, name string) {
-	return 0, ""
+// PeerPID has no portable implementation; callers treat 0 as unknown.
+func PeerPID(net.Conn) int {
+	return 0
+}
+
+func processName(int) string {
+	return ""
 }

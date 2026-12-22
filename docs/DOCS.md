@@ -513,6 +513,7 @@ Needs no `git` or `go`, only network access to GitHub.
 2. Compares the tag with the installed version using semver precedence. It only installs a **newer** version. If the installed version is equal it prints `Passman is up to date.`; if it is newer (for example a local build ahead of the last release) it prints `Passman <installed> is newer than the latest release (<latest>).` and changes nothing.
 3. Downloads `checksums.txt` and `checksums.txt.sig` and verifies the Ed25519 signature with the public key built into passman. A bad or missing signature stops the upgrade.
 4. Downloads `passman_<version>_<os>_<arch>` into a temp file next to the current binary, checks its SHA-256 against the signed checksums, then atomically renames it over the current binary (symlinks are followed, so the link target is replaced). On any failure the current binary is left untouched.
+5. If the background agent is running, restarts it from the new binary (step `Restarting the passman agent`). The agent outlives the command that started it, so otherwise it would keep serving SSH with the old code. Cached passwords are dropped; the next command asks for the master password once.
 
 The version is part of every asset name, so the signed checksums of an older release cannot be passed off as a newer one. Builds that are not a release version (`dev`) refuse to upgrade. Supported platforms: darwin and linux, amd64 and arm64.
 
@@ -540,6 +541,11 @@ Passman caches the master password in a background agent (similar to
 - Passwords are held in memory with a configurable TTL
 - The agent auto-starts on first use and auto-shuts down when all entries expire
   (unless it serves SSH, see below)
+- The agent reports its version. Every command that unlocks a vault (and
+  `passman ssh env`) checks it and replaces an agent left running by an
+  **older** passman (or one too old to report a version) with the current
+  binary. A newer agent or a `dev` build is left alone, so two installed
+  binaries never keep restarting each other
 
 ## SSH agent
 

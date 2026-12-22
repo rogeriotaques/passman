@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rogerio/passman/internal/agent"
 	"github.com/rogerio/passman/internal/release"
 	"github.com/spf13/cobra"
 )
@@ -25,6 +26,11 @@ var (
 	releasePublicKey = release.PublicKey
 	httpClient       = &http.Client{Timeout: 5 * time.Minute}
 	upgradeDestPath  = ""
+	// restartAgent replaces the running agent with the freshly installed
+	// binary, whatever version the agent reports.
+	restartAgent = func(sock, sshSock, sshVault string) error {
+		return agent.EnsureAgent(sock, sshSock, sshVault, func(string) bool { return true })
+	}
 )
 
 const (
@@ -89,6 +95,18 @@ func runUpgrade(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	update.finish()
+
+	// The running agent is still the old binary and would keep serving SSH
+	// with the old code until it exits.
+	if app.AutoStartAgent && app.SocketPath != "" && agent.NewClient(app.SocketPath).Ping() {
+		restart := ui.start("Restarting the passman agent")
+		if err := restartAgent(app.SocketPath, app.SSHSocketPath, app.SSHUnlockVault); err != nil {
+			restart.fail()
+			ui.end()
+			return fmt.Errorf("passman was upgraded, but the agent could not be restarted: %w (run `passman lock`, then stop the `passman _agent` process)", err)
+		}
+		restart.finish()
+	}
 
 	ui.line("Done.")
 	ui.end()
