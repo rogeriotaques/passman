@@ -10,6 +10,7 @@
 - **Tests**: `internal/agent/client_test.go` (`TestServer_PingReportsVersion`, `TestClient_ShutdownStopsTheAgent`, `..._ShutdownWithoutAgentIsANoop`, `TestEnsureAgent_KeepsAgentThatIsNotOutdated`, `..._ReplacesOutdatedAgent`, `..._StartsAgentWhenNoneRuns`), the two expiry regressions above, `TestAgentOutdated`, `TestStoreInAgent_ChecksRunningAgent`, `TestUpgrade_RestartsRunningAgent`, `..._NoAgentRunningNothingToRestart`, `..._AgentRestartFailureIsReported`. Suite clean under `-race`.
 - **E2E** (isolated `HOME` under `/tmp`, because the opencode temp path exceeds the 104-byte socket limit): a 0.9.0 binary started the agent → `passman-new unlock` replaced it (old pid gone, new `_agent` running, password cached in the new one); later commands from either binary kept the new agent.
 - **For the user's machine**: the running agent is still the pre-0.9.0 one. Once this build is installed, the first vault command (or a new shell running `passman ssh env`) replaces it. Until then: `pkill -f 'passman _agent'`, then run `passman unlock`.
+- **Released**: commit `beb756a` pushed to `master`, `gh release create v0.9.1`; the Release workflow succeeded (4 binaries + signed checksums; signature, darwin_arm64 checksum and `--version` verified locally). The installed `~/.local/bin/passman` (0.9.0) was left for the user to run `passman upgrade`. 0.9.0's upgrade code does not restart the agent, so for this one upgrade the replacement happens on the next vault command.
 
 ## 2026-12-17: SSH keys listed while locked, unlock on first signature, every vault (0.9.0)
 
